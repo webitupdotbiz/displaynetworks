@@ -122,7 +122,10 @@ export default class ChannelCtrl {
     try {
       const scope = this.getOwnerScope(req);
       const deleted = await writeStore(db => {
-        const index = db.channels.findIndex(c => (c._id === req.params.id || c.name === req.params.id.toLowerCase()) && (!scope || c.owner === scope));
+        let index = db.channels.findIndex(c => c._id === req.params.id && (!scope || c.owner === scope));
+        if (index < 0) {
+          index = db.channels.findIndex(c => c.name === req.params.id.toLowerCase() && (!scope || c.owner === scope));
+        }
         return index < 0 ? null : db.channels.splice(index, 1)[0];
       });
       if (!deleted) return res.status(404).json({ error: 'Channel not found' });

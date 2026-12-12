@@ -76,6 +76,42 @@ describe('ChannelCtrl with lowdb data', () => {
     expect(absent.status).toHaveBeenCalledWith(404);
   });
 
+  it('deletes the ID match before a channel whose name matches that ID', async () => {
+    const id = '60c72b2f9b1d8b2bad123456';
+    const nameMatch = store.channel({ _id: 'other-id', name: id });
+    const idMatch = store.channel({ _id: id, name: 'target' });
+    store.data.channels.push(nameMatch, idMatch);
+    channelCache.set(nameMatch.name, nameMatch);
+    channelCache.set(idMatch.name, idMatch);
+
+    const res = store.response();
+    await ctrl.delete(store.request({ id }, {}, { id: 'owner-1', role: 'groupadmin' }), res);
+
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(store.data.channels).toEqual([nameMatch]);
+    expect(channelCache.get(idMatch.name)).toBeUndefined();
+    expect(channelCache.get(nameMatch.name)).toEqual(nameMatch);
+    expect(notify).toHaveBeenCalledWith('target');
+  });
+
+  it('falls back to a scoped name when the ID belongs to another owner', async () => {
+    const id = '60c72b2f9b1d8b2bad123456';
+    const foreign = store.channel({ _id: id, name: 'foreign', owner: 'owner-2' });
+    const nameMatch = store.channel({ _id: 'other-id', name: id, owner: 'owner-1' });
+    store.data.channels.push(foreign, nameMatch);
+    const group = { id: 'owner-1', role: 'groupadmin' };
+
+    const res = store.response();
+    await ctrl.delete(store.request({ id }, {}, group), res);
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(store.data.channels).toEqual([foreign]);
+
+    const missing = store.response();
+    await ctrl.delete(store.request({ id }, {}, group), missing);
+    expect(missing.status).toHaveBeenCalledWith(404);
+    expect(store.data.channels).toEqual([foreign]);
+  });
+
   it('returns a public channel with applicable rules and caches lookups', async () => {
     store.data.channels.push(store.channel({ tags: ['id:demo'] }));
     store.data.rules.push(store.rule({ tags: ['id:demo'] }));
