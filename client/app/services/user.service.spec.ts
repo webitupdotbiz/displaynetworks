@@ -4,13 +4,11 @@ import { provideHttpClient } from '@angular/common/http';
 import { UserService, UserData } from './user.service';
 import { UserType, UserPayloadType } from '../user';
 import { SavedUser } from './auth.service';
-import { ObjectId } from 'bson';
 
 describe('UserService', () => {
   let service: UserService;
   let httpMock: HttpTestingController;
   const mockIdStr = '60c72b2f9b1d8b2bad123456';
-  const mockObjectId = new ObjectId(mockIdStr);
 
   const mockUser: UserType = {
     _id: mockIdStr,
@@ -46,7 +44,7 @@ describe('UserService', () => {
   });
 
   it('should download selectable dropdown target tags', () => {
-    const tags = ['cambridge', 'waltham'];
+    const tags = { tags: ['cambridge', 'waltham'], channels: ['id:screen'] };
     service.getDropdownTags(mockIdStr).subscribe((res) => {
       expect(res).toEqual(tags);
     });
@@ -69,18 +67,18 @@ describe('UserService', () => {
 
   it('should fetch users list tracking parameters mapping without pointer references', () => {
     const mockRes: UserData = { count: 1, users: [mockUser] };
-    service.getUsers(undefined, { role: 'admin' }).subscribe((res) => {
+    service.getUsers(undefined, { term: 'admin' }).subscribe((res) => {
       expect(res).toEqual(mockRes);
     });
 
-    const req = httpMock.expectOne((r) => r.url === '/_api/users/' && r.params.has('role'));
+    const req = httpMock.expectOne((r) => r.url === '/_api/users/' && r.params.has('term'));
     expect(req.request.method).toBe('GET');
     req.flush(mockRes);
   });
 
   it('should append index offset identities to user profile queries', () => {
     const mockRes: UserData = { count: 1, users: [mockUser] };
-    service.getUsers(mockObjectId, {}).subscribe((res) => {
+    service.getUsers(mockIdStr).subscribe((res) => {
       expect(res).toEqual(mockRes);
     });
 
@@ -90,11 +88,11 @@ describe('UserService', () => {
   });
 
   it('should pull user structural counter sizes', () => {
-    service.countUsers().subscribe((res) => expect(res.count).toBe(1));
+    service.countUsers().subscribe((res) => expect(res).toBe(1));
 
     const req = httpMock.expectOne('/_api/users/count');
     expect(req.request.method).toBe('GET');
-    req.flush({ count: 1 });
+    req.flush(1);
   });
 
   it('should inject verified registration records downstream', () => {

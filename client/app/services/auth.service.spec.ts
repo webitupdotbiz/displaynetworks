@@ -4,7 +4,6 @@ import { JwtHelperService } from '@auth0/angular-jwt';
 import { of, throwError } from 'rxjs';
 import { AuthService, SavedUser } from './auth.service';
 import { UserService } from '../services/user.service';
-import { ObjectId } from 'bson';
 
 describe('AuthService', () => {
   let service: AuthService;
@@ -15,7 +14,7 @@ describe('AuthService', () => {
   let routerMock: jest.Mocked<Partial<Router>>;
   let localStorageStore: Record<string, string>;
 
-  const mockObjectId = new ObjectId('60c72b2f9b1d8b2bad123456');
+  const mockObjectId = '60c72b2f9b1d8b2bad123456';
   const mockUserPayload: SavedUser = {
     id: mockObjectId,
     _id: mockObjectId,
@@ -282,9 +281,7 @@ describe('AuthService', () => {
       const now = Date.now();
       userServiceMock.login.mockReturnValue(of({ accessToken: 'active-token', refreshToken: 'refresh-token' }));
       const refreshSpy = jest.spyOn(service, 'refreshAccessToken').mockResolvedValue('renewed-token');
-      jest.spyOn(service.jwtHelper, 'getTokenExpirationDate').mockImplementation((token: string) => {
-        return new Date(now + (token === 'renewed-token' ? 10000 : 5000));
-      });
+      jest.spyOn(service.jwtHelper, 'getTokenExpirationDate').mockReturnValue(new Date(now + 5000));
 
       service.login({ email: 'test@test.com', password: 'pass' }).subscribe();
       tick(1000);

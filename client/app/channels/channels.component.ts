@@ -5,7 +5,6 @@ import { FormsModule, ReactiveFormsModule } from '@angular/forms';
 import { HttpErrorResponse } from '@angular/common/http';
 import { UntypedFormGroup, UntypedFormControl, Validators, UntypedFormBuilder, AbstractControl, ValidationErrors } from '@angular/forms';
 import { firstValueFrom, Observable, debounceTime, map, catchError, of } from 'rxjs';
-import { ObjectId } from 'bson';
 
 import { BaseTableComponent } from '../shared/base-table.component';
 import { AuthService } from '../services/auth.service';
@@ -33,12 +32,12 @@ export class ChannelsComponent extends BaseTableComponent<Entry> {
   @ViewChild('bgcolor') bgcolor: ElementRef | undefined;
 
   origin = window.location.origin;
-  tags: String[] = [];
+  tags: string[] = [];
   fullscreen = undefined;
   savedEntry: Entry | undefined;
-  savedTags: String[] = [];
+  savedTags: string[] = [];
   entry: Entry | undefined;
-  viewId = new ObjectId();
+  viewId = '';
   private channelService = inject(ChannelService);
   public auth = inject(AuthService);
   private formBuilder = inject(UntypedFormBuilder);
@@ -51,9 +50,7 @@ export class ChannelsComponent extends BaseTableComponent<Entry> {
   currentFrameId = 0;
   viewPosition = 0;
   
-  // Notice: items, total, listlastDate, view states, and loaders are now inherited.
-  // Overriding listlastDate to handle the specific ObjectId type safely
-  override listlastDate: ObjectId | undefined = undefined;
+  override listlastDate: string | undefined = undefined;
 
   scrollAmount = { step: 1, mod: 0 };
   settingsUpdated = false;
@@ -110,11 +107,11 @@ export class ChannelsComponent extends BaseTableComponent<Entry> {
 
     if (view === 'edit') {
       const id = this.route?.snapshot.paramMap.get('id');
-      if (!id || !ObjectId.isValid(id)) {
+      if (!id) {
         this.showError = 'Channel not found';
         return;
       }
-      this.channelService.getEntry(new ObjectId(id)).subscribe({
+      this.channelService.getEntry(id).subscribe({
         next: entry => this.openEditForm(entry),
         error: error => this.showError = error?.error?.error ?? 'Channel not found'
       });
@@ -215,7 +212,8 @@ export class ChannelsComponent extends BaseTableComponent<Entry> {
     let entry: Entry = {
       name: this.addChannelForm.value.addName,
       displayName: this.addChannelForm.value.addName,
-      owner: this.auth.currentUser.role !== 'groupadmin' ? new ObjectId(this.auth.currentUser.role) : this.auth.currentUser.id,
+      owner: this.auth.currentUser.role === 'groupadmin' || this.auth.currentUser.role === 'admin'
+        ? this.auth.currentUser.id : this.auth.currentUser.role,
       value: this.addChannelForm.value.addValue,
       tags: this.tags,
       notes: this.addChannelForm.value.addNotes ?? '',
@@ -268,7 +266,7 @@ export class ChannelsComponent extends BaseTableComponent<Entry> {
     this.urlInputAdd = 'url';
     this.view = "list";
     this.entry = undefined;
-    this.viewId = new ObjectId();
+    this.viewId = '';
     setTimeout(() => {
       window.scrollTo(0, this.vscrollPosition);
       this.vscrollTrack = true;
@@ -374,7 +372,7 @@ export class ChannelsComponent extends BaseTableComponent<Entry> {
     this.savedEntry = undefined;
     this.view = "list";
     this.entry = undefined;
-    this.viewId = new ObjectId();
+    this.viewId = '';
     setTimeout(() => {
         window.scrollTo(0, this.vscrollPosition);
         this.vscrollTrack = true;

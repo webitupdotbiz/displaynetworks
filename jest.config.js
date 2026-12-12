@@ -27,18 +27,14 @@ export default {
   },
   collectCoverageFrom: [
     'client/**/*.ts',
-    '!client/**/*.module.ts',
-    '!client/main.ts',
-    '!client/polyfills.ts',
-    '!client/test.ts',
-    '!client/environments/**'
+    '!client/test.ts'
   ],
   coverageThreshold: {
-    global: {
-      branches: 70,
-      functions: 70,
-      lines: 70,
-      statements: 70
+    './client/**/*.ts': {
+      branches: 80,
+      functions: 80,
+      lines: 80,
+      statements: 80
     }
   }
 };

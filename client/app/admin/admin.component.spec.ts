@@ -13,7 +13,6 @@ import { UserService, UserData } from '../services/user.service';
 import { ThemeService } from '../services/theme.service';
 import { ToastComponent } from '../shared/toast/toast.component';
 import { UserType } from '../user';
-import { ObjectId } from 'bson';
 
 const mockActivatedRoute = {
   paramMap: of(convertToParamMap({ name: 'surfing' }))
@@ -149,6 +148,7 @@ describe('AdminComponent', () => {
     expect(component.addButtonTitle).toBe('Add User');
     expect(component.noUsersMessage).toBe('This group has no users');
     expect(component.successDeleteMessage).toBe('User successfully deleted');
+    expect(component.getSearchPlaceholder()).toBe('Users');
   });
 
   it('should clear the search box only when term is non-empty', () => {
@@ -371,7 +371,7 @@ describe('AdminComponent', () => {
     const router = TestBed.inject(Router);
     const navigateSpy = jest.spyOn(router, 'navigate').mockResolvedValue(true);
     (component as any).route = {
-      snapshot: { routeConfig: {}, paramMap: convertToParamMap({ id: 'not-an-object-id' }) }
+      snapshot: { routeConfig: {}, paramMap: convertToParamMap({}) }
     };
 
     component.enableAdding();
@@ -385,7 +385,7 @@ describe('AdminComponent', () => {
   });
 
   it('should load a valid routed user for editing and report lookup failures', () => {
-    const user = { _id: new ObjectId(), tags: [], email: 'route@example.com' } as any;
+    const user = { _id: 'route-user-id', tags: [], email: 'route@example.com' } as any;
     (component as any).route = {
       snapshot: { routeConfig: {}, paramMap: convertToParamMap({ id: user._id.toString() }) }
     };
@@ -397,6 +397,35 @@ describe('AdminComponent', () => {
     (mockUserService.getUser as jest.Mock).mockReturnValueOnce(throwError(() => ({ error: { error: 'lookup failed' } })));
     (component as any).applyRouteView('edit');
     expect(component.showError).toBe('lookup failed');
+
+    (mockUserService.getUser as jest.Mock).mockReturnValueOnce(throwError(() => ({})));
+    (component as any).applyRouteView('edit');
+    expect(component.showError).toBe('User not found');
+  });
+
+  it('navigates to routed edits and falls back to the user list', () => {
+    const navigate = jest.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    (component as any).route = {
+      snapshot: { routeConfig: {}, paramMap: convertToParamMap({}) }
+    };
+    const user: UserType = { _id: 'string-user-id', tags: [], email: 'route@example.com', role: 'user', active: true, search: '', notes: '', updatedAt: '' };
+    component.enableEditing(user);
+    expect(navigate).toHaveBeenLastCalledWith(['/_admin', 'string-user-id', 'edit'], { state: { returnToList: true } });
+    component.cancelAdding();
+    expect(navigate).toHaveBeenLastCalledWith(['/_admin']);
+    (component as any).applyRouteView('add');
+    expect(component.view).toBe('add');
+  });
+
+  it('ignores status updates when nothing has changed', () => {
+    const user: UserType = { _id: 'user-1', active: true, tags: [], email: 'a@example.com', role: 'user', search: '', notes: '', updatedAt: '' };
+    component.items = [user];
+    component.user = user;
+    (component as any).handleUsersSocketMessage(JSON.stringify({ type: 'user-status', userId: 'user-1', active: true }));
+    expect(component.items[0]).toBe(user);
+    expect(component.user).toBe(user);
+    (component as any).handleUsersSocketMessage(JSON.stringify({ type: 'user-status', active: false }));
+    expect(component.items[0]).toBe(user);
   });
 
   it('should update active status from websocket messages and ignore invalid payloads', () => {

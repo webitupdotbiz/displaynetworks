@@ -1,7 +1,6 @@
 import { Injectable, inject } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { Observable } from 'rxjs';
-import { ObjectId } from 'bson';
 
 import { UserPayloadType, UserType } from '../user';
 import { AuthTokens } from './auth.service';
@@ -31,8 +30,8 @@ export class UserService {
     };
   }
 
-  getDropdownTags(id: string): Observable<string[]> {
-    return this.http.get<string[]>(`/_api/user/${id}/tags/selector`, this.getAuthOptions());
+  getDropdownTags(id: string): Observable<{ tags: string[]; channels: string[] }> {
+    return this.http.get<{ tags: string[]; channels: string[] }>(`/_api/user/${id}/tags/selector`, this.getAuthOptions());
   }
 
   login(credentials: Record<string, string>): Observable<AuthTokens> {
@@ -43,51 +42,51 @@ export class UserService {
     return this.http.post<AuthTokens>('/_api/refresh', JSON.stringify({ refreshToken }), this.options);
   }
 
-  getUsers(lastId: ObjectId | undefined, params: any): Observable<UserData> {
+  getUsers(lastId: string | undefined, params?: { term: string }): Observable<UserData> {
     const options = this.getAuthOptions();
     const paramsObj = { headers: options.headers, params };
     if (lastId) return this.http.get<UserData>('/_api/users/' + lastId, paramsObj);
     return this.http.get<UserData>('/_api/users/', paramsObj);
   }
 
-  countUsers(): Observable<any> {
-    return this.http.get('/_api/users/count', this.getAuthOptions());
+  countUsers(): Observable<number> {
+    return this.http.get<number>('/_api/users/count', this.getAuthOptions());
   }
 
-  addUser(user: UserPayloadType): Observable<any> {
+  addUser(user: UserPayloadType): Observable<UserType> {
     const params = { data: user, origin: window.location.origin };
-    return this.http.post('/_api/user', params, this.getAuthOptions());
+    return this.http.post<UserType>('/_api/user', params, this.getAuthOptions());
   }
 
-  resendInvite(user: UserType): Observable<any> {
+  resendInvite(user: UserType): Observable<{ success: boolean; email: string }> {
     const params = { userId: user._id, origin: window.location.origin };
-    return this.http.post('/_api/user/invite', params, this.getAuthOptions());
+    return this.http.post<{ success: boolean; email: string }>('/_api/user/invite', params, this.getAuthOptions());
   }
 
-  getUser(user: { id?: ObjectId; _id?: ObjectId }): Observable<any> {
+  getUser(user: { id?: string; _id?: string }): Observable<UserType> {
     const userId = user._id ?? user.id;
     if (!userId) throw new Error('No user id available');
-    return this.http.get(`/_api/user/${userId}`, this.getAuthOptions());
+    return this.http.get<UserType>(`/_api/user/${userId}`, this.getAuthOptions());
   }
 
-  editUser(user: UserType): Observable<any> {
-    return this.http.put(`/_api/user/${user._id}`, JSON.stringify(user), this.getAuthOptions());
+  editUser(user: UserType): Observable<{ message: string }> {
+    return this.http.put<{ message: string }>(`/_api/user/${user._id}`, JSON.stringify(user), this.getAuthOptions());
   }
 
-  deleteUser(user: UserType): Observable<any> {
-    return this.http.delete(`/_api/user/${user._id}`, this.getAuthOptions());
+  deleteUser(user: UserType): Observable<{ message: string }> {
+    return this.http.delete<{ message: string }>(`/_api/user/${user._id}`, this.getAuthOptions());
   }
 
-  initiateReset(email: string): Observable<any> {
+  initiateReset(email: string): Observable<Record<string, never>> {
     const params = { email: email, origin: window.location.origin };
-    return this.http.post('/_api/user/reset', params, this.options);
+    return this.http.post<Record<string, never>>('/_api/user/reset', params, this.options);
   }
 
-  verifyReset(token: string): Observable<any> {
-    return this.http.get('/_api/reset/' + token, this.options);
+  verifyReset(token: string): Observable<UserType> {
+    return this.http.get<UserType>('/_api/reset/' + token, this.options);
   }
 
-  submitResetPassword(token: string, params: any): Observable<any> {
-    return this.http.post('/_api/reset/' + token, params, this.options);
+  submitResetPassword(token: string, params: { password: string; origin?: string }): Observable<UserType> {
+    return this.http.post<UserType>('/_api/reset/' + token, params, this.options);
   }
 }

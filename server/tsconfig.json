@@ -21,6 +21,7 @@
   ],
   "exclude": [
     "**/*.spec.ts",
-    "test-setup.ts"
+    "test-setup.ts",
+    "test-support.ts"
   ]
 }

@@ -4,7 +4,7 @@ import { of, throwError } from 'rxjs';
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { ReactiveFormsModule, FormBuilder } from '@angular/forms';
-import { provideRouter } from '@angular/router';
+import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
 
 import { RulesComponent } from './rules.component';
 import { RuleService, Rule } from '../services/rules.service';
@@ -40,6 +40,7 @@ const dummyRule: Rule = {
 
 const mockRuleService = {
   getOrderedRules: jest.fn(() => of({ rules: [dummyRule], count: 1 })),
+  getRule: jest.fn(() => of(dummyRule)),
   addRule: jest.fn((rule: Rule) => of({ ...rule, _id: 'new_rule_id', priority: 200 })),
   editRule: jest.fn((rule: Rule) => of(rule)),
   deleteRule: jest.fn((rule: Rule) => of({})),
@@ -47,7 +48,7 @@ const mockRuleService = {
 };
 
 const mockUserService = {
-  getDropdownTags: jest.fn((id: string) => of(['boston', 'cambridge', 'waltham', 'retail', 'promo']))
+  getDropdownTags: jest.fn((id: string) => of({ tags: ['boston', 'cambridge', 'waltham', 'retail', 'promo'], channels: [] }))
 };
 
 const mockThemeService = {
@@ -86,6 +87,7 @@ describe('Component: Rules', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    mockAuthService.currentUser = { id: 'mock-user-id', role: 'admin' };
 
     await TestBed.configureTestingModule({
       imports: [ RulesComponent, ReactiveFormsModule ],
@@ -263,7 +265,7 @@ describe('Component: Rules', () => {
 
   it('should change sequence ordering targets when index shifts happen', async () => {
     const secondaryRule = { ...dummyRule, _id: 'rule_2', priority: 50 };
-    component.items = [dummyRule, secondaryRule];
+    component.items = [{ ...dummyRule }, secondaryRule];
 
     await component.movePriority(0, 'down');
 
@@ -275,7 +277,7 @@ describe('Component: Rules', () => {
   it('should fallback to baseline layout structures if priority shifts throw database errors', async () => {
     mockRuleService.swapPriority.mockImplementationOnce(() => throwError(() => new Error('Lock failure')));
     const secondaryRule = { ...dummyRule, _id: 'rule_2', priority: 50 };
-    component.items = [dummyRule, secondaryRule];
+    component.items = [{ ...dummyRule }, secondaryRule];
 
     await component.movePriority(0, 'down');
 
@@ -449,7 +451,7 @@ describe('Component: Rules', () => {
   }));
 
   it('should cover edit and delete error branches plus priority guard conditions', async () => {
-    component.entry = dummyRule;
+    component.entry = { ...dummyRule };
     mockRuleService.editRule.mockReturnValueOnce(throwError(() => ({ error: { error: 'bad edit' } })));
     component.editEntry({
       editName: 'x',
@@ -483,5 +485,68 @@ describe('Component: Rules', () => {
     component.cancelEditing();
 
     expect(component.view).toBe('list');
+  });
+
+  it('loads routed rule edits and handles missing IDs and lookup errors', () => {
+    component['route'] = { snapshot: { routeConfig: {}, paramMap: convertToParamMap({}) } } as ActivatedRoute;
+    component['applyRouteView']('add');
+    expect(component.view).toBe('add');
+    component['applyRouteView']('edit');
+    expect(component.showError).toBe('Rule not found');
+    component['route'] = { snapshot: { routeConfig: {}, paramMap: convertToParamMap({ id: 'rule_1' }) } } as ActivatedRoute;
+    mockRuleService.getRule.mockReturnValueOnce(of(dummyRule)).mockReturnValueOnce(throwError(() => ({})));
+    component['applyRouteView']('edit');
+    expect(component.entry).toBe(dummyRule);
+    expect(mockRuleService.getRule).toHaveBeenCalledWith('admin', 'rule_1');
+    component['applyRouteView']('edit');
+    expect(component.showError).toBe('Rule not found');
+    component['applyRouteView']('list');
+    expect(component.view).toBe('list');
+  });
+
+  it('navigates to routed add and edit views and returns to the list', () => {
+    component['route'] = { snapshot: { routeConfig: {}, paramMap: convertToParamMap({}) } } as ActivatedRoute;
+    const navigate = jest.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    component.enableAdding();
+    expect(navigate).toHaveBeenLastCalledWith(['/_rules/new'], { state: { returnToList: true } });
+    component.enableEditing(dummyRule);
+    expect(navigate).toHaveBeenLastCalledWith(['/_rules', 'rule_1', 'edit'], { state: { returnToList: true } });
+    component.cancelAdding();
+    expect(navigate).toHaveBeenLastCalledWith(['/_rules']);
+  });
+
+  it('edits targeting tags and days independently of the add form', () => {
+    component.enableEditing({ ...dummyRule, tags: ['boston'], daysOfWeek: [1] });
+    component.onTagSelected(createMockSelectEvent('cambridge'));
+    expect(component.currentTags).toEqual(['boston', 'cambridge']);
+    component.removeTag('boston');
+    expect(component.currentTags).toEqual(['cambridge']);
+    expect(component.selectableTags).toContain('boston');
+    expect(component.isDaySelected(1)).toBe(true);
+    component.toggleDay(1);
+    component.toggleDay(2);
+    expect(component.isDaySelected(1)).toBe(false);
+    expect(component.isDaySelected(2)).toBe(true);
+  });
+
+  it('uses the group administrator ID as the owner', async () => {
+    mockAuthService.currentUser.role = 'groupadmin';
+    component.ngOnInit();
+    expect(component.addRuleForm.controls.owner.value).toBe('mock-user-id');
+    await component.addRule();
+    expect(mockRuleService.addRule).toHaveBeenCalledWith(expect.objectContaining({ owner: 'mock-user-id' }));
+    component.enableEditing({ ...dummyRule });
+    component.editEntry(component.editRuleForm.getRawValue());
+    expect(mockRuleService.editRule).toHaveBeenCalledWith(expect.objectContaining({ owner: 'mock-user-id' }));
+  });
+
+  it('moves a rule up and does not send swaps for entries without IDs', async () => {
+    component.items = [{ ...dummyRule }, { ...dummyRule, _id: 'second', priority: 200 }];
+    await component.movePriority(1, 'up');
+    expect(component.items.map(rule => rule._id)).toEqual(['second', 'rule_1']);
+    mockRuleService.swapPriority.mockClear();
+    component.items = [{ ...dummyRule, _id: undefined }, { ...dummyRule }];
+    await component.movePriority(0, 'down');
+    expect(mockRuleService.swapPriority).not.toHaveBeenCalled();
   });
 });

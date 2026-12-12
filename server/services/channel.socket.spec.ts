@@ -3,6 +3,7 @@ import http from 'http';
 import { AddressInfo } from 'net';
 import { WebSocket as WsClient, RawData } from 'ws';
 import jwt from 'jsonwebtoken';
+import type { Database } from '../store.js';
 
 type ChannelDoc = {
   name: string;
@@ -44,22 +45,21 @@ type MockWebSocket = {
   send: jest.Mock<(data: string) => void>;
 };
 
-const channelFindOneMock = jest.fn<(query: { name: string }) => { lean: () => Promise<ChannelDoc | null> }>();
-const channelFindMock = jest.fn<(query: { owner: string }, projection?: { name: number; _id: number }) => { lean: () => Promise<{ name: string }[]> }>();
-const ruleFindMock = jest.fn<(query: { owner: string }) => { sort: (sortObj: Record<string, number>) => { lean: () => Promise<RuleDoc[]> } }>();
-
-jest.unstable_mockModule('../models/channel.js', () => ({
-  __esModule: true,
-  default: {
-    findOne: (...args: unknown[]) => channelFindOneMock(...(args as [query: { name: string }])),
-    find: (...args: unknown[]) => channelFindMock(...(args as [query: { owner: string }, projection?: { name: number; _id: number }]))
-  }
-}));
-
-jest.unstable_mockModule('../models/rule.js', () => ({
-  __esModule: true,
-  default: {
-    find: (...args: unknown[]) => ruleFindMock(...(args as [query: { owner: string }]))
+const channelsByName = new Map<string, ChannelDoc>();
+const rulesByOwner = new Map<string, RuleDoc[]>();
+const storeRead = jest.fn();
+jest.unstable_mockModule('../store.js', () => ({
+  readStore: <T>(read: (data: Readonly<Database>) => T): T => {
+    storeRead();
+    return read({
+      users: [],
+      channels: [...channelsByName.values()].map(channel => ({
+        ...channel, _id: channel.name, notes: '', createdAt: '', updatedAt: ''
+      })),
+      rules: [...rulesByOwner.values()].flat().map((rule, index) => ({
+        ...rule, _id: String(index), createdAt: '', updatedAt: ''
+      }))
+    });
   }
 }));
 
@@ -77,9 +77,6 @@ describe('channel.socket service', () => {
   let baseWsUrl: string;
   const previousTokenSecret = process.env.TOKEN_SECRET;
   const activeSockets = new Set<WsClient>();
-
-  const channelsByName = new Map<string, ChannelDoc>();
-  const rulesByOwner = new Map<string, RuleDoc[]>();
 
   const waitForOpen = (ws: WsClient): Promise<void> =>
     new Promise((resolve, reject) => {
@@ -151,24 +148,6 @@ describe('channel.socket service', () => {
   beforeAll(async () => {
     process.env.TOKEN_SECRET = process.env.TOKEN_SECRET || 'test-token-secret';
 
-    channelFindOneMock.mockImplementation((query) => ({
-      lean: jest.fn<() => Promise<ChannelDoc | null>>().mockResolvedValue(channelsByName.get(query.name) ?? null)
-    }));
-
-    channelFindMock.mockImplementation((query) => ({
-      lean: jest.fn<() => Promise<{ name: string }[]>>().mockResolvedValue(
-        [...channelsByName.values()]
-          .filter((channel) => channel.owner === query.owner)
-          .map((channel) => ({ name: channel.name }))
-      )
-    }));
-
-    ruleFindMock.mockImplementation((query) => ({
-      sort: jest.fn<(sortObj: Record<string, number>) => { lean: () => Promise<RuleDoc[]> }>().mockReturnValue({
-        lean: jest.fn<() => Promise<RuleDoc[]>>().mockResolvedValue(rulesByOwner.get(query.owner) ?? [])
-      })
-    }));
-
     server = http.createServer();
     startChannelSocketServer(server);
 
@@ -181,9 +160,7 @@ describe('channel.socket service', () => {
   });
 
   beforeEach(() => {
-    channelFindOneMock.mockClear();
-    channelFindMock.mockClear();
-    ruleFindMock.mockClear();
+    storeRead.mockClear();
     channelsByName.clear();
     rulesByOwner.clear();
     channelCache.clearAll();
@@ -470,7 +447,7 @@ describe('channel.socket service', () => {
     hub.socketTimezones.set(wsMock, 'UTC');
 
     await hub.notifyOwnerChanged('owner-db');
-    expect(channelFindMock).toHaveBeenCalledWith({ owner: 'owner-db' }, { name: 1, _id: 0 });
+    expect(storeRead).toHaveBeenCalled();
   });
 
   it('stores timezone from display handshake and normalizes invalid values', () => {
@@ -600,8 +577,7 @@ describe('channel.socket service', () => {
 
     await notifyOwnerChanged('owner-3');
 
-    expect(channelFindMock).not.toHaveBeenCalled();
-    expect(channelFindOneMock).not.toHaveBeenCalled();
+    expect(storeRead).not.toHaveBeenCalled();
   });
 
   it('returns early for notifyChannelChanged and notifyUserStatusChanged with invalid or unsubscribed inputs', async () => {
@@ -609,7 +585,7 @@ describe('channel.socket service', () => {
     await notifyChannelChanged('unsubscribed-channel');
     notifyUserStatusChanged('', true);
 
-    expect(channelFindOneMock).not.toHaveBeenCalled();
+    expect(storeRead).not.toHaveBeenCalled();
   });
 
   it('skips broadcast when effective value is unchanged', async () => {
@@ -684,7 +660,7 @@ describe('channel.socket service', () => {
     activeSockets.delete(ws);
 
     await notifyChannelChanged('cleanup-test');
-    expect(channelFindOneMock).toHaveBeenCalledTimes(1);
+    expect(storeRead).toHaveBeenCalled();
   });
 
   it('reevaluates all subscribed channels on scheduler tick', async () => {

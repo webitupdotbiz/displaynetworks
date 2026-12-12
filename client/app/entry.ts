@@ -1,12 +1,10 @@
-import { ObjectId } from 'bson';
-
 export class Entry {
-  _id?: ObjectId | undefined;
+  _id?: string | undefined;
   name: string = '';
   displayName: string = ''
-  owner: ObjectId | undefined;
+  owner: string | undefined;
   value: string = '';
-  tags: String[] = [];
+  tags: string[] = [];
   notes: string = '';
   search?: string = '';
   updatedAt?: string = '';

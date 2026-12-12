@@ -3,8 +3,9 @@ import { WebSocket, WebSocketServer } from 'ws';
 import jwt from 'jsonwebtoken';
 import { getJwtSecret } from '../middleware/utils/jwt.js';
 
-import Channel, { IChannel } from '../models/channel.js';
-import Rule, { IRule } from '../models/rule.js';
+import type { IChannel } from '../models/channel.js';
+import type { IRule } from '../models/rule.js';
+import { readStore } from '../store.js';
 import { RuleEngine } from './rule.engine.js';
 import { channelCache, rulesCache } from './store.cache.js';
 
@@ -137,7 +138,7 @@ export class ChannelSocketHub {
     }
 
     if (candidateChannels.size === 0) {
-      const channels = await Channel.find({ owner: ownerId }, { name: 1, _id: 0 }).lean();
+      const channels = readStore(db => db.channels.filter(channel => channel.owner === ownerId));
       channels.forEach((channel) => {
         if (channel?.name) candidateChannels.add(this.normalizeChannelName(channel.name));
       });
@@ -438,7 +439,7 @@ export class ChannelSocketHub {
     let channel = channelCache.get(channelName);
 
     if (!channel) {
-      const dbChannel = await Channel.findOne({ name: channelName }).lean<IChannel>();
+      const dbChannel = readStore(db => db.channels.find(item => item.name === channelName));
       if (!dbChannel) return null;
       channel = dbChannel;
       channelCache.set(channelName, dbChannel);
@@ -448,9 +449,8 @@ export class ChannelSocketHub {
 
     let rules = rulesCache.get(ownerId);
     if (!rules) {
-      const dbRules = await Rule.find({ owner: ownerId, isActive: true })
-        .sort({ priority: 1 })
-        .lean<IRule[]>();
+      const dbRules = readStore(db => db.rules.filter(rule => rule.owner === ownerId && rule.isActive)
+        .sort((a, b) => a.priority - b.priority));
       rules = dbRules;
       rulesCache.set(ownerId, dbRules);
     }

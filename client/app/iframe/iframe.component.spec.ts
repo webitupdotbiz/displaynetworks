@@ -56,4 +56,12 @@ describe('Component: View', () => {
     expect(actualUrl).toBe('/_view/index.html?name=surfing');
     expect(iframeEl.nativeElement.src).toContain('/_view/index.html?name=surfing');
   });
+
+  it('does not set an iframe URL when the route has no name', () => {
+    mockActivatedRoute.paramMap = of(convertToParamMap({}));
+    component.iframeUrl = undefined;
+    component.ngOnInit();
+    expect(component.iframeUrl).toBeUndefined();
+    mockActivatedRoute.paramMap = of(convertToParamMap({ name: 'surfing' }));
+  });
 });

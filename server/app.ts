@@ -5,7 +5,7 @@ import helmet from 'helmet';
 import morgan from 'morgan';
 import { join as pathJoin } from 'path';
 
-import { connectToMongo } from './mongo.js';
+import { initializeStore } from './store.js';
 import setRoutes from './routes.js';
 import { startChannelSocketServer } from './services/channel.socket.js';
 import { getJwtSecret } from './middleware/utils/jwt.js';
@@ -33,7 +33,7 @@ export const main = async (): Promise<void> => {
   try {
     getJwtSecret('TOKEN_SECRET');
     getJwtSecret('REFRESH_TOKEN_SECRET');
-    await connectToMongo();
+    await initializeStore();
     app.get('/*', (req, res) => {
       res.sendFile(pathJoin(publicDir, 'index.html'));
     });
@@ -46,6 +46,7 @@ export const main = async (): Promise<void> => {
     });
   } catch (err) {
     console.error(err);
+    process.exitCode = 1;
   }
 };
 

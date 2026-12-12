@@ -1,9 +1,6 @@
-import { ObjectId } from 'bson';
-
 export interface UserType {
-    _id?: ObjectId | undefined;
+    _id?: string | undefined;
     email: string;
-    password: string;
     role: string;
     resetPasswordToken?: string; 
     resetPasswordExpires?: number;
@@ -17,7 +14,7 @@ export interface UserType {
   export interface UserPayloadType {
     email: string;
     search: string,
-    tags: String[],
+    tags: string[],
     notes: string,
   }
   

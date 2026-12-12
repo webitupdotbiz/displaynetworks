@@ -109,7 +109,16 @@ describe('LoginComponent', () => {
     component.forgotPassword();
     tick();
 
-    expect(component.forgotEmail.nativeElement.value).toBe('user@example.com');
+    expect(component.forgotEmail?.nativeElement.value).toBe('user@example.com');
+  }));
+
+  it('opens the forgot form even when the login email is empty', fakeAsync(() => {
+    component.loginEmail = { nativeElement: { value: '' } } as any;
+    component.forgotEmail = { nativeElement: { value: '' } } as any;
+    component.forgotPassword();
+    tick();
+    expect(component.showForgotPassword).toBe(true);
+    expect(component.forgotEmail?.nativeElement.value).toBe('');
   }));
 
   it('should reset the view back to login', () => {

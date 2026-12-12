@@ -3,13 +3,11 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import { provideHttpClient } from '@angular/common/http';
 import { ChannelService, ChannelData } from './channel.service';
 import { Entry } from '../entry';
-import { ObjectId } from 'bson';
 
 describe('ChannelService', () => {
   let service: ChannelService;
   let httpMock: HttpTestingController;
   const mockId = '60c72b2f9b1d8b2bad123456';
-  const mockObjectId = new ObjectId(mockId);
   
   const mockEntry: Entry = {
     _id: mockId,
@@ -59,7 +57,7 @@ describe('ChannelService', () => {
   it('should fetch channels with lastId', () => {
     const mockResponse: ChannelData = { count: 1, channels: [mockEntry] };
 
-    service.getChannels(mockId, mockObjectId, {}).subscribe((data) => {
+    service.getChannels(mockId, mockId).subscribe((data) => {
       expect(data).toEqual(mockResponse);
     });
 
@@ -69,38 +67,36 @@ describe('ChannelService', () => {
   });
 
   it('should fetch count with id', () => {
-    service.count(mockObjectId).subscribe((res) => {
-      expect(res).toEqual({ count: 5 });
+    service.count(mockId).subscribe((res) => {
+      expect(res).toBe(5);
     });
 
     const req = httpMock.expectOne(`/_api/user/${mockId}/channels/count`);
     expect(req.request.method).toBe('GET');
-    req.flush({ count: 5 });
+    req.flush(5);
   });
 
   it('should fetch count without id', () => {
-    service.count(undefined as unknown as ObjectId).subscribe((res) => {
-      expect(res).toEqual({ count: 10 });
+    service.count(undefined).subscribe((res) => {
+      expect(res).toBe(10);
     });
 
     const req = httpMock.expectOne('/_api/channels/count');
     expect(req.request.method).toBe('GET');
-    req.flush({ count: 10 });
+    req.flush(10);
   });
 
   it('should add an entry', () => {
-    service.addEntry(mockEntry).subscribe((res) => {
-      expect(res).toEqual({ success: true });
-    });
+    service.addEntry(mockEntry).subscribe((res) => expect(res).toEqual(mockEntry));
 
     const req = httpMock.expectOne('/_api/channels');
     expect(req.request.method).toBe('POST');
     expect(req.request.body).toBe(JSON.stringify(mockEntry));
-    req.flush({ success: true });
+    req.flush(mockEntry);
   });
 
   it('should get a single entry by id', () => {
-    service.getEntry(mockObjectId).subscribe((res) => {
+    service.getEntry(mockId).subscribe((res) => {
       expect(res).toEqual(mockEntry);
     });
 
@@ -111,23 +107,23 @@ describe('ChannelService', () => {
 
   it('should edit an entry', () => {
     service.editEntry(mockEntry).subscribe((res) => {
-      expect(res).toEqual({ updated: true });
+      expect(res).toEqual({ message: 'updated' });
     });
 
     const req = httpMock.expectOne(`/_api/channels/${mockId}`);
     expect(req.request.method).toBe('PUT');
     expect(req.request.body).toBe(JSON.stringify(mockEntry));
-    req.flush({ updated: true });
+    req.flush({ message: 'updated' });
   });
 
   it('should delete an entry', () => {
     service.deleteEntry(mockEntry).subscribe((res) => {
-      expect(res).toEqual({ deleted: true });
+      expect(res).toEqual({ message: 'deleted' });
     });
 
     const req = httpMock.expectOne(`/_api/channels/${mockId}`);
     expect(req.request.method).toBe('DELETE');
-    req.flush({ deleted: true });
+    req.flush({ message: 'deleted' });
   });
 
   it('should get an entry by name', () => {
@@ -165,5 +161,13 @@ describe('ChannelService', () => {
 
     const req = httpMock.expectOne('/_api/channels/check/error-name');
     req.error(new ProgressEvent('Network error'));
+  });
+
+  it('sends an empty authentication header when no token is stored', () => {
+    jest.spyOn(Storage.prototype, 'getItem').mockReturnValue(null);
+    service.getChannels(mockId, undefined).subscribe();
+    const req = httpMock.expectOne(`/_api/user/${mockId}/channels`);
+    expect(req.request.headers.get('x-access-token')).toBe('');
+    req.flush({ count: 0, channels: [] });
   });
 });

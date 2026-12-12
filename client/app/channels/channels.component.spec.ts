@@ -1,11 +1,10 @@
 import { ComponentFixture, TestBed, fakeAsync, tick } from '@angular/core/testing';
 import { NO_ERRORS_SCHEMA } from '@angular/core';
-import { ActivatedRoute, convertToParamMap } from '@angular/router';
+import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
 import { of, throwError } from 'rxjs';
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { ReactiveFormsModule, UntypedFormBuilder } from '@angular/forms';
-import { ObjectId } from 'bson';
 
 import { ChannelsComponent } from './channels.component';
 import { ChannelService } from '../services/channel.service';
@@ -23,6 +22,7 @@ describe('Component: Channels', () => {
   let fixture: ComponentFixture<ChannelsComponent>;
   let channelService: {
     getChannels: jest.Mock;
+    getEntry: jest.Mock;
     addEntry: jest.Mock;
     editEntry: jest.Mock;
     deleteEntry: jest.Mock;
@@ -35,7 +35,7 @@ describe('Component: Channels', () => {
   beforeEach(() => {
     authService = {
       currentUser: {
-        id: new ObjectId().toHexString(),
+        id: 'group-admin-id',
         role: 'groupadmin'
       }
     };
@@ -47,6 +47,7 @@ describe('Component: Channels', () => {
     };
     channelService = {
       getChannels: jest.fn().mockReturnValue(of({ channels: [], count: 0 })),
+      getEntry: jest.fn(),
       addEntry: jest.fn().mockReturnValue(of({})),
       editEntry: jest.fn().mockReturnValue(of({})),
       deleteEntry: jest.fn().mockReturnValue(of({})),
@@ -108,7 +109,7 @@ describe('Component: Channels', () => {
   });
 
   it('should append fetched channels and update pagination state', () => {
-    const entry = { _id: new ObjectId(), name: 'one', displayName: 'one', value: 'value', tags: [], updatedAt: '2024-01-01T00:00:00.000Z' } as unknown as Entry;
+    const entry = { _id: 'one', name: 'one', displayName: 'one', value: 'value', tags: [], updatedAt: '2024-01-01T00:00:00.000Z' } as unknown as Entry;
     component['handleResponseData']({ channels: [entry], count: 1 } as any);
     expect(component.items).toContain(entry);
     expect(component.total).toBe(1);
@@ -174,7 +175,7 @@ describe('Component: Channels', () => {
   it('should add a new entry and reset the form state', async () => {
     component.addChannelForm.patchValue({ addName: 'new-channel', addValue: 'value' });
     component.tags = ['tag'];
-    const created = { _id: new ObjectId(), name: 'new-channel', displayName: 'new-channel', value: 'value', tags: ['tag'] } as unknown as Entry;
+    const created = { _id: 'new-channel', name: 'new-channel', displayName: 'new-channel', value: 'value', tags: ['tag'] } as unknown as Entry;
     channelService.addEntry.mockReturnValue(of(created));
 
     await component.addEntry();
@@ -200,7 +201,7 @@ describe('Component: Channels', () => {
   }));
 
   it('should enable editing and support the no-id branch', () => {
-    const entry = { _id: new ObjectId(), name: 'demo', displayName: 'demo', value: 'value', tags: ['one'] } as unknown as Entry;
+    const entry = { _id: 'demo', name: 'demo', displayName: 'demo', value: 'value', tags: ['one'] } as unknown as Entry;
     component.enableEditing(entry);
     expect(component.view).toBe('edit');
     expect(component.entry).toBe(entry);
@@ -279,8 +280,8 @@ describe('Component: Channels', () => {
   }));
 
   it('should update an entry inside the list and sort by latest update', () => {
-    const first = { _id: new ObjectId(), name: 'first', updatedAt: '2024-01-01T00:00:00.000Z' } as Entry;
-    const second = { _id: new ObjectId(), name: 'second', updatedAt: '2024-02-01T00:00:00.000Z' } as Entry;
+    const first: Entry = { _id: 'first', name: 'first', displayName: 'first', owner: 'owner', value: '', tags: [], notes: '', updatedAt: '2024-01-01T00:00:00.000Z' };
+    const second: Entry = { ...first, _id: 'second', name: 'second', updatedAt: '2024-02-01T00:00:00.000Z' };
     component.items = [first, second];
 
     const updated = { ...second, updatedAt: '2024-03-01T00:00:00.000Z' } as Entry;
@@ -290,7 +291,7 @@ describe('Component: Channels', () => {
   });
 
   it('should edit and delete entries successfully', () => {
-    const entry = { _id: new ObjectId(), name: 'edit-me', displayName: 'edit-me', value: 'before', tags: [] } as unknown as Entry;
+    const entry = { _id: 'edit-me', name: 'edit-me', displayName: 'edit-me', value: 'before', tags: [] } as unknown as Entry;
     component.entry = entry;
     component.items = [entry];
     channelService.editEntry.mockReturnValue(of({}));
@@ -305,7 +306,7 @@ describe('Component: Channels', () => {
   });
 
   it('should surface edit and delete errors', () => {
-    const entry = { _id: new ObjectId(), name: 'edit-me', displayName: 'edit-me', value: 'before', tags: [] } as unknown as Entry;
+    const entry = { _id: 'edit-me', name: 'edit-me', displayName: 'edit-me', value: 'before', tags: [] } as unknown as Entry;
     component.entry = entry;
     channelService.editEntry.mockReturnValue(throwError(() => ({ error: { error: 'edit-failed' } })));
     component.editEntry({ editName: 'edited', editValue: 'after' });
@@ -354,4 +355,49 @@ describe('Component: Channels', () => {
     tick(500);
     expect(sameEntryResult).toBeNull();
   }));
+
+  it('loads routed edits and reports missing or failed channel lookups', () => {
+    component['route'] = { snapshot: { routeConfig: {}, paramMap: convertToParamMap({}) } } as ActivatedRoute;
+    component['applyRouteView']('add');
+    expect(component.view).toBe('add');
+    component['applyRouteView']('edit');
+    expect(component.showError).toBe('Channel not found');
+
+    component['route'] = { snapshot: { routeConfig: {}, paramMap: convertToParamMap({ id: 'channel-1' }) } } as ActivatedRoute;
+    const entry: Entry = { _id: 'channel-1', name: 'one', displayName: 'one', owner: 'owner', value: 'url', tags: [], notes: '' };
+    channelService.getEntry.mockReturnValueOnce(of(entry)).mockReturnValueOnce(throwError(() => ({})));
+    component['applyRouteView']('edit');
+    expect(component.entry).toBe(entry);
+    component['applyRouteView']('edit');
+    expect(component.showError).toBe('Channel not found');
+    component['applyRouteView']('list');
+    expect(component.view).toBe('list');
+  });
+
+  it('navigates to routed add and edit views and returns to the list', () => {
+    component['route'] = { snapshot: { routeConfig: {}, paramMap: convertToParamMap({}) } } as ActivatedRoute;
+    const navigate = jest.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    const entry: Entry = { _id: 'channel-1', name: 'one', displayName: 'one', owner: 'owner', value: 'url', tags: [], notes: '' };
+    component.enableAdding();
+    expect(navigate).toHaveBeenLastCalledWith(['/_channels/new'], { state: { returnToList: true } });
+    component.enableEditing(entry);
+    expect(navigate).toHaveBeenLastCalledWith(['/_channels', 'channel-1', 'edit'], { state: { returnToList: true } });
+    component.cancelEditing();
+    expect(navigate).toHaveBeenLastCalledWith(['/_channels']);
+  });
+
+  it('clears playlist fields for empty and non-playlist inputs', () => {
+    component.urlInputAdd = 'url';
+    component.dataChangedAdd({ target: { value: 'not a playlist' } } as unknown as Event);
+    expect(component.textAreaAdd).toBe('');
+    component.urlInputAdd = 'list';
+    component.dataChangedAdd({ target: { value: '' } } as unknown as Event);
+    expect(component.addChannelForm.value.addValue).toBe('');
+    component.urlInputEdit = 'url';
+    component.dataChangedEdit({ target: { value: 'not a playlist' } } as unknown as Event);
+    expect(component.textAreaEdit).toBe('');
+    component.urlInputEdit = 'list';
+    component.dataChangedEdit({ target: { value: '' } } as unknown as Event);
+    expect(component.editChannelForm.value.editValue).toBe('');
+  });
 });

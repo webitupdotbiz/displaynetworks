@@ -2,8 +2,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { Request, Response } from 'express';
 import jwt, { JwtPayload } from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
-import User, { IUser } from '../models/user.js';
-import BaseCtrl from './base.js';
+import { type IUser, type PublicUser, publicUser } from '../models/user.js';
+import { newId, readStore, writeStore } from '../store.js';
 import sendEmail from '../services/emailService.js';
 import { notifyUserStatusChanged } from '../services/channel.socket.js';
 import { getAccessTokenTtlSeconds, getRefreshTokenTtlSeconds, getJwtSecret, signToken } from '../middleware/utils/jwt.js';
@@ -51,10 +51,22 @@ function isUserJwtPayload(decoded: unknown): decoded is UserJwtPayload {
   );
 }
 
-export default class UserCtrl extends BaseCtrl<IUser> {
-  model = User;
+export default class UserCtrl {
+  private updateUser = async (id: string, patch: Partial<IUser>): Promise<IUser | null> =>
+    writeStore(db => {
+      const index = db.users.findIndex(user => user._id === id);
+      if (index < 0) return null;
+      if (patch.email !== undefined) {
+        patch.email = validateEmail(patch.email.trim()).toLowerCase();
+        if (db.users.some(user => user._id !== id && user.email === patch.email)) {
+          throw new Error('Email already exists');
+        }
+      }
+      db.users[index] = { ...db.users[index], ...patch, updatedAt: new Date().toISOString() };
+      return db.users[index];
+    });
 
-  override update = async (req: Request, res: Response): Promise<Response> => {
+  update = async (req: Request, res: Response): Promise<Response> => {
     try {
       const body = requireBodyObject(req.body);
       validateOptionalString(body, 'email');
@@ -62,7 +74,7 @@ export default class UserCtrl extends BaseCtrl<IUser> {
       validateOptionalString(body, 'notes');
       validateOptionalStringArray(body, 'tags');
       const payload = copyAllowedFields(body, ['email', 'search', 'tags', 'notes']);
-      await this.model.findOneAndUpdate({ _id: req.params.id }, payload);
+      await this.updateUser(req.params.id, payload as Partial<IUser>);
       return res.status(200).json({ message: 'OK' });
     } catch (err) {
       const error = err instanceof Error ? err.message : 'An unknown error occurred';
@@ -70,24 +82,22 @@ export default class UserCtrl extends BaseCtrl<IUser> {
     }
   };
 
-  override getAll = async (req: Request, res: Response): Promise<Response> => {
+  getAll = async (req: Request, res: Response): Promise<Response> => {
     try {
       res.header('Cache-Control', 'private, no-cache, no-store, must-revalidate');
       res.header('Expires', '-1');
       res.header('Pragma', 'no-cache');
-      const params: Record<string, unknown> = {};
-      const result: { count?: number; users?: IUser[] } = {};
+      const result: { count?: number; users?: PublicUser[] } = {};
       const searchRegex = createSearchRegex(req.query.term);
-      if (searchRegex) params.search = searchRegex;
-      params.role = req?.user?.role === 'admin' ? 'groupadmin' : req?.user?.id;
-      
-      const count = await this.model.countDocuments(params);
-      result.count = count;
-      if (req.params.last) {
-        params._id = { $lt: req.params.last };
-      }
-      const docs = await this.model.find(params).limit(15).sort({ updatedAt: -1 });
-      result.users = docs;
+      const role = req?.user?.role === 'admin' ? 'groupadmin' : req?.user?.id;
+      const matches = readStore(db => db.users.filter(user =>
+        user.role === role && (!searchRegex || searchRegex.test(user.search))));
+      result.count = matches.length;
+      matches.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b._id.localeCompare(a._id));
+      const lastIndex = req.params.last ? matches.findIndex(user => user._id === req.params.last) : -1;
+      result.users = (req.params.last && lastIndex < 0
+        ? matches.filter(user => user._id < req.params.last)
+        : matches.slice(lastIndex + 1)).slice(0, 15).map(publicUser);
       return res.status(200).json(result);
     } catch (err) {
       const error = err instanceof Error ? err.message : 'An unknown error occurred';
@@ -111,7 +121,7 @@ login = async (req: Request, res: Response): Promise<Response> => {
         return res.status(500).json({ error: 'JWT secrets misconfigured' });
       }
 
-      const user = await this.model.findOne({ email }).exec();
+      const user = readStore(db => db.users.find(candidate => candidate.email === email));
       if (!user || !user.password) {
         return res.sendStatus(403);
       }
@@ -124,7 +134,7 @@ login = async (req: Request, res: Response): Promise<Response> => {
       const userIdStr = user._id.toString();
 
       if (!user.active) {
-        await this.model.findOneAndUpdate({ _id: user._id }, { active: true }).exec();
+        await this.updateUser(user._id, { active: true });
         notifyUserStatusChanged(userIdStr, true);
       }
 
@@ -165,7 +175,7 @@ refresh = async (req: Request, res: Response): Promise<Response> => {
       }
       const userId = decoded.user.id;
 
-      const user = await this.model.findById(userId).exec();
+      const user = readStore(db => db.users.find(candidate => candidate._id === userId));
       if (!user) {
         return res.status(401).json({ error: 'User not found' });
       }
@@ -234,7 +244,7 @@ refresh = async (req: Request, res: Response): Promise<Response> => {
       }
       if (origin) validateOrigin(origin);
 
-      const recipient = await this.model.findById(recipientId).exec();
+      const recipient = readStore(db => db.users.find(candidate => candidate._id === recipientId));
       if (!recipient) {
         return res.status(404).json({ error: 'Recipient user not found' });
       }
@@ -248,15 +258,12 @@ refresh = async (req: Request, res: Response): Promise<Response> => {
 
       const hashedPassword = await hashPassword(token);
       const hashedToken = hashResetToken(token);
-      await this.model.findOneAndUpdate(
-        { _id: recipientId },
-        {
+      await this.updateUser(recipientId, {
           resetPasswordToken: hashedToken,
           resetPasswordExpires: Date.now() + 365 * 24 * 60 * 60 * 1000,
           password: hashedPassword,
           active: false,
-        }
-      ).exec();
+        });
 
       this.sendInviteEmail(senderRole === 'admin', origin, recipient.email, token);
       return res.status(200).json({ success: true, email: recipient.email });
@@ -273,7 +280,7 @@ refresh = async (req: Request, res: Response): Promise<Response> => {
       }
       validateEmail(body.email);
       if (body.origin !== undefined) validateOrigin(body.origin);
-      const user = await this.model.findOne({ email: body.email }).exec();
+      const user = readStore(db => db.users.find(candidate => candidate.email === body.email));
       if (!user) {
         return res.sendStatus(403);
       }
@@ -288,7 +295,10 @@ refresh = async (req: Request, res: Response): Promise<Response> => {
       user.resetPasswordToken = hashResetToken(token);
       user.resetPasswordExpires = Date.now() + 24 * 60 * 60 * 1000;
 
-      await this.model.findOneAndUpdate({ _id: user._id }, user).exec();
+      await this.updateUser(user._id, {
+        resetPasswordToken: user.resetPasswordToken,
+        resetPasswordExpires: user.resetPasswordExpires
+      });
 
       this.sendResetEmail(typeof body.origin === 'string' ? body.origin : '', body.email, token);
       return res.status(200).json({});
@@ -307,10 +317,9 @@ refresh = async (req: Request, res: Response): Promise<Response> => {
         return res.sendStatus(400);
       }
 
-      const user = await this.model.findOne({
-        resetPasswordToken: hashResetToken(token),
-        resetPasswordExpires: { $gt: Date.now() }
-      }).exec();
+      const user = readStore(db => db.users.find(candidate =>
+        candidate.resetPasswordToken === hashResetToken(token) &&
+        (candidate.resetPasswordExpires ?? 0) > Date.now()));
 
       if (!user) {
         return res.sendStatus(400);
@@ -319,25 +328,21 @@ refresh = async (req: Request, res: Response): Promise<Response> => {
       const hashedPassword = await hashPassword(password);
       const userIdStr = user._id.toString();
 
-      await this.model.findOneAndUpdate(
-        { _id: user._id },
-        {
+      await this.updateUser(user._id, {
           password: hashedPassword,
           resetPasswordToken: '',
           resetPasswordExpires: undefined,
           active: true,
-        }
-      ).exec();
+        });
 
       notifyUserStatusChanged(userIdStr, true);
 
-      const updatedUser = await this.model.findById(user._id).lean().exec();
+      const updatedUser = readStore(db => db.users.find(candidate => candidate._id === user._id));
       if (!updatedUser) {
         return res.sendStatus(500);
       }
 
-      const { password: _password, ...sanitizedUser } = updatedUser;
-      return res.status(200).json(sanitizedUser);
+      return res.status(200).json(publicUser(updatedUser));
     } catch {
       return res.sendStatus(500);
     }
@@ -345,26 +350,23 @@ refresh = async (req: Request, res: Response): Promise<Response> => {
 
   showReset = async (req: Request, res: Response): Promise<Response> => {
     try {
-      const user = await this.model.findOne({
-        resetPasswordToken: hashResetToken(req.params.token),
-        resetPasswordExpires: { $gt: Date.now() }
-      }).exec();
+      const user = readStore(db => db.users.find(candidate =>
+        candidate.resetPasswordToken === hashResetToken(req.params.token) &&
+        (candidate.resetPasswordExpires ?? 0) > Date.now()));
 
       if (!user) {
         return res.sendStatus(400);
       }
 
-      return res.status(200).json(user);
+      return res.status(200).json(publicUser(user));
     } catch {
       return res.sendStatus(500);
     }
   };
 
 private sanitizeInsert = (req: Request, hashpass: string, token: string) => {
-    const data = req.body?.data;
-    if (!data) {
-      throw new Error('Missing request data payload');
-    }
+    const body = requireBodyObject(req.body);
+    const data = requireBodyObject(body.data);
     const { email, search, tags, notes } = data;
     const roledata = req?.user?.role;
     const userId = typeof req?.user?.id === 'string' ? req.user.id : '';
@@ -390,7 +392,7 @@ private sanitizeInsert = (req: Request, hashpass: string, token: string) => {
 
     return {
       email,
-      search,
+      search: typeof search === 'string' ? search : '',
       tags: normalizedTags,
       notes: typeof notes === 'string' ? notes : '',
       role,
@@ -401,7 +403,7 @@ private sanitizeInsert = (req: Request, hashpass: string, token: string) => {
     };
   };
 
-  override insert = async (req: Request, res: Response): Promise<Response> => {
+  insert = async (req: Request, res: Response): Promise<Response> => {
     try {
       const token = await new Promise<string>((resolve, reject) => {
         randomBytes(20, (err, buf) => {
@@ -410,19 +412,52 @@ private sanitizeInsert = (req: Request, hashpass: string, token: string) => {
         });
       });
       const hashedPassword = await hashPassword(token);
-      const origin = req.body?.origin;
+      const body = requireBodyObject(req.body);
+      const origin = body.origin;
       if (origin && typeof origin !== 'string') {
         throw new Error('Invalid Origin parameter');
       }
       if (origin) validateOrigin(origin);
       const sanitizedData = this.sanitizeInsert(req, hashedPassword, token);
-      const obj = await new this.model(sanitizedData).save();
-      this.sendInviteEmail(req.user?.role === 'admin', origin, req.body.data.email, token);
+      const now = new Date().toISOString();
+      const obj: IUser = {
+        ...sanitizedData,
+        _id: newId(),
+        email: sanitizedData.email.trim().toLowerCase(),
+        search: sanitizedData.search ?? '',
+        createdAt: now,
+        updatedAt: now
+      };
+      await writeStore(db => {
+        if (db.users.some(user => user.email === obj.email)) throw new Error('Email already exists');
+        db.users.push(obj);
+      });
+      this.sendInviteEmail(req.user?.role === 'admin', typeof origin === 'string' ? origin : '', sanitizedData.email, token);
 
-      return res.status(201).json(obj);
+      return res.status(201).json(publicUser(obj));
     } catch (err) {
       const error = err instanceof Error ? err.message : 'An unknown error occurred';
       return res.status(400).json({ error });
+    }
+  };
+
+  get = async (req: Request, res: Response): Promise<Response> => {
+    const user = readStore(db => db.users.find(candidate => candidate._id === req.params.id));
+    return user ? res.status(200).json(publicUser(user)) : res.status(404).json({ error: 'User not found' });
+  };
+
+  count = async (_req: Request, res: Response): Promise<Response> =>
+    res.status(200).json(readStore(db => db.users.length));
+
+  delete = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      await writeStore(db => {
+        const index = db.users.findIndex(user => user._id === req.params.id);
+        if (index >= 0) db.users.splice(index, 1);
+      });
+      return res.status(200).json({ message: 'OK' });
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : 'An unknown error occurred' });
     }
   };
 }

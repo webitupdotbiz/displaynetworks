@@ -1,75 +1,78 @@
 #!/bin/bash
-
-SCRIPT_OWNER=$(stat -c '%U' "$0")
-if [ "$EUID" -eq 0 ]; then
-    exec sudo -u "$SCRIPT_OWNER" "/var/www/displaynetworks/sys/backup.sh" "$@"
-fi
+set -euo pipefail
 
 APP_DIR="/var/www/displaynetworks"
-LOG_FILE="$APP_DIR/dn.log"
+if [ "$EUID" -eq 0 ]; then
+    APP_USER=$(stat -c '%U' "$APP_DIR")
+    exec sudo -u "$APP_USER" bash "$0" "$@"
+fi
+
 ENV_FILE="$APP_DIR/.env-prod"
+LOG_FILE="$APP_DIR/dn.log"
+exec > >(tee -a "$LOG_FILE") 2>&1
+umask 077
 
-mkdir -p "$APP_DIR"
-
-exec > >(tee -a "$LOG_FILE")
-exec 2> >(tee -a "$LOG_FILE" >&2)
-
-if [ -f "$ENV_FILE" ]; then
-    source "$ENV_FILE"
-else
-    echo "$(date '+%Y-%m-%d %H:%M:%S') Config file $ENV_FILE not found."
-    exec 1>&- 2>&-
-    wait 
-    exit 1
+export NVM_DIR="$HOME/.nvm"
+if [ -s "$NVM_DIR/nvm.sh" ]; then
+    source "$NVM_DIR/nvm.sh"
+    cd "$APP_DIR"
+    nvm use >/dev/null
 fi
 
-if [[ -z "$BACKUP_TYPE" || -z "$BACKUP_HOST" || -z "$BACKUP_USER" || -z "$BACKUP_PASSWORD" || -z "$MONGODB_BACKUP_URI" ]]; then
-    echo "$(date '+%Y-%m-%d %H:%M:%S') Backup environment variables are not defined"
-    exec 1>&- 2>&-
-    wait 
-    exit 1
-fi
-
-notify_failure() {
-    echo "$(date '+%Y-%m-%d %H:%M:%S') Backup failed. Sending notification..."
-    NODE_BIN=$(which node || echo "/usr/bin/node")
-    $NODE_BIN /var/www/displaynetworks/sys/notify.js "$APP_ADMIN_LOGIN_EMAIL" "Backup Failed" "Display Networks server backup failed at $(date)"
-    exec 1>&- 2>&-
-    wait
+STAGE=""
+cleanup() {
+    local status=$?
+    if [ "$status" -ne 0 ]; then
+        failure
+    fi
+    if [ -n "$STAGE" ] && [ -d "$STAGE" ]; then
+        rm -rf "$STAGE"
+    fi
+    return "$status"
 }
+failure() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') Backup failed." >&2
+    if [ -n "${APP_ADMIN_LOGIN_EMAIL:-}" ]; then
+        node "$APP_DIR/sys/notify.js" "$APP_ADMIN_LOGIN_EMAIL" "Backup Failed" \
+            "Display Networks server backup failed at $(date)" || echo "Error sending backup notification." >&2
+    fi
+}
+trap cleanup EXIT
 
-set -e
-trap 'notify_failure' ERR
+if [ ! -f "$ENV_FILE" ]; then
+    echo "Error: config file $ENV_FILE not found." >&2
+    exit 1
+fi
+cd "$APP_DIR"
+STAGE=$(mktemp -d)
+source "$APP_DIR/sys/load-env.sh"
+
+for name in BACKUP_TYPE BACKUP_HOST BACKUP_USER BACKUP_PASSWORD; do
+    if [ -z "${!name:-}" ]; then
+        echo "Error: $name is not configured." >&2
+        exit 1
+    fi
+done
+
+DATABASE_PATH=$(node -p "require('node:path').resolve(process.cwd(), process.env.LOWDB_PATH || 'data/displaynetworks.jsonl')")
+if [ ! -s "$DATABASE_PATH" ]; then
+    echo "Error: lowdb data file is missing or empty." >&2
+    exit 1
+fi
+
+cp "$DATABASE_PATH" "$STAGE/database.jsonl"
+LOWDB_PATH="$STAGE/database.jsonl" node --input-type=module -e \
+    "import { initializeStore } from './dist/server/store.js'; await initializeStore();"
+cp "$ENV_FILE" "$STAGE/app.env"
+printf '%s\n' 'displaynetworks-lowdb-v2' > "$STAGE/format.txt"
+ARCHIVE="backup_$(date +%Y-%m-%d_%H%M%S).zip"
+zip -qj "$STAGE/$ARCHIVE" "$STAGE/database.jsonl" "$STAGE/app.env" "$STAGE/format.txt"
 
 export RCLONE_CONFIG_MYREMOTE_TYPE="$BACKUP_TYPE"
 export RCLONE_CONFIG_MYREMOTE_HOST="$BACKUP_HOST"
 export RCLONE_CONFIG_MYREMOTE_USER="$BACKUP_USER"
-export RCLONE_CONFIG_MYREMOTE_PASS=$(rclone obscure "$BACKUP_PASSWORD")
-
-TIMESTAMP=$(date +%Y-%m-%d_%H%M)
-TMP_DIR="/tmp/backup_stage_$TIMESTAMP"
-FINAL_ZIP="/tmp/backup_$TIMESTAMP.zip"
-
-mkdir -p "$TMP_DIR"
-chmod 700 "$TMP_DIR"
-
-# Dump application database
-mongodump --uri="$MONGODB_BACKUP_URI" --db=displaynetworks --archive="$TMP_DIR/database.gz" --gzip --quiet
-
-# Dump authentication users and custom roles for disaster recovery.
-mongodump --uri="$MONGODB_BACKUP_URI" --db=admin --dumpDbUsersAndRoles --archive="$TMP_DIR/users.gz" --gzip --quiet
-
-cp "$ENV_FILE" "$TMP_DIR/app.env"
-zip -rj "$FINAL_ZIP" "$TMP_DIR" > /dev/null
-
-rclone copy "$FINAL_ZIP" myremote:/ -q
-rclone delete myremote:/ --min-age 10d -q
-
-rm -rf "$TMP_DIR" "$FINAL_ZIP"
-echo "$(date '+%Y-%m-%d %H:%M:%S') [Success] Backup created and uploaded: $(basename "$FINAL_ZIP")"
-
-# close standard output and standard error
-exec 1>&-
-exec 2>&-
-
-wait
+export RCLONE_CONFIG_MYREMOTE_PASS
+RCLONE_CONFIG_MYREMOTE_PASS=$(rclone obscure "$BACKUP_PASSWORD")
+rclone --config /dev/null copy "$STAGE/$ARCHIVE" myremote:/ -q
+rclone --config /dev/null delete myremote:/ --include 'backup_*.zip' --min-age "${BACKUP_RETENTION:-10d}" -q
+echo "$(date '+%Y-%m-%d %H:%M:%S') Backup created and uploaded: $ARCHIVE"
