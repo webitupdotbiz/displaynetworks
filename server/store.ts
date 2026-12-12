@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { access, mkdir, readFile, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import bcrypt from 'bcryptjs';
-import { open, type Db } from 'lowdb';
+import { open, type Db, type DeepReadonly } from 'lowdb';
 import type { IUser } from './models/user.js';
 import type { IChannel } from './models/channel.js';
 import type { IRuleDoc } from './models/rule.js';
@@ -13,6 +13,12 @@ export interface Database {
   channels: IChannel[];
   rules: IRuleDoc[];
 }
+
+type Detached<T> = T extends readonly (infer Item)[]
+  ? Detached<Item>[]
+  : T extends object
+    ? { -readonly [Key in keyof T]: Detached<T[Key]> }
+    : T;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -136,11 +142,16 @@ export async function initializeStore(): Promise<void> {
   database = db;
 }
 
-export function readStore<T>(read: (data: Readonly<Database>) => T): T {
+export function readStore<T>(read: (data: DeepReadonly<Database>) => T): Detached<T> {
   if (!database) throw new Error('Database has not been initialized');
-  const snapshot: unknown = JSON.parse(JSON.stringify(database.data));
-  if (!isDatabase(snapshot)) throw new Error('Invalid lowdb database structure');
-  return read(snapshot);
+  const result = read(database.data);
+  if (result === undefined) return result as Detached<T>;
+  if (result !== null && typeof result === 'object' && 'then' in result && typeof result.then === 'function') {
+    throw new Error('Store read callback must be synchronous');
+  }
+  const serialized = JSON.stringify(result);
+  if (serialized === undefined) throw new Error('Store read result must be JSON-serializable');
+  return JSON.parse(serialized);
 }
 
 export function writeStore<T>(update: (data: Database) => T): Promise<T> {
