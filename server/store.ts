@@ -157,17 +157,23 @@ export function readStore<T>(read: (data: DeepReadonly<Database>) => T): Detache
 export function writeStore<T>(update: (data: Database) => T): Promise<T> {
   const operation = writes.then(async () => {
     if (!database) throw new Error('Database has not been initialized');
-    const snapshot: unknown = JSON.parse(JSON.stringify(database.data));
-    if (!isDatabase(snapshot)) throw new Error('Invalid lowdb database structure');
-    const next = snapshot;
-    const result = update(next);
-    if (!isDatabase(next)) throw new Error('Invalid lowdb database structure');
+    let result: T;
     database.update(draft => {
-      if (JSON.stringify(draft.users) !== JSON.stringify(next.users)) draft.users = next.users;
-      if (JSON.stringify(draft.channels) !== JSON.stringify(next.channels)) draft.channels = next.channels;
-      if (JSON.stringify(draft.rules) !== JSON.stringify(next.rules)) draft.rules = next.rules;
+      const selected = update(draft);
+      if (selected !== null && typeof selected === 'object' && 'then' in selected && typeof selected.then === 'function') {
+        void Promise.resolve(selected).catch(error => console.error('Asynchronous store write callback failed:', error));
+        throw new Error('Store write callback must be synchronous');
+      }
+      if (!isDatabase(draft)) throw new Error('Invalid lowdb database structure');
+      if (selected === undefined) {
+        result = selected;
+      } else {
+        const serialized = JSON.stringify(selected);
+        if (serialized === undefined) throw new Error('Store write result must be JSON-serializable');
+        result = JSON.parse(serialized);
+      }
     });
-    return structuredClone(result);
+    return result!;
   });
   writes = operation.then(() => undefined, () => undefined);
   return operation;
