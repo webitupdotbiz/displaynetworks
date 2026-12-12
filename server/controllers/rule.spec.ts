@@ -3,16 +3,21 @@ import * as store from '../test-support.js';
 
 const notify = jest.fn<(owner: string) => Promise<void>>().mockResolvedValue(undefined);
 jest.unstable_mockModule('../store.js', () => store);
-jest.unstable_mockModule('../services/channel.socket.js', () => ({ notifyOwnerChanged: notify }));
+jest.unstable_mockModule('../services/channel.socket.js', () => ({
+  notifyOwnerChanged: notify,
+  notifyChannelChanged: jest.fn<(name: string) => Promise<void>>().mockResolvedValue(undefined)
+}));
 
 const { default: RuleCtrl } = await import('./rule.js');
-const { rulesCache } = await import('../services/store.cache.js');
+const { default: ChannelCtrl } = await import('./channel.js');
+const { channelCache, rulesCache } = await import('../services/store.cache.js');
 
 describe('RuleCtrl with lowdb data', () => {
   const ctrl = new RuleCtrl();
   const group = { id: 'owner-1', role: 'groupadmin' };
   beforeEach(() => {
     store.resetData();
+    channelCache.clearAll();
     rulesCache.clearAll();
     notify.mockClear();
   });
@@ -48,10 +53,37 @@ describe('RuleCtrl with lowdb data', () => {
       startDate: '2024-01-01T00:00:00.000Z', endDate: null, startTime: null,
       scheduleType: 'GLOBAL_INSTANT', timezone: 'Europe/London'
     });
+
     expect(notify).toHaveBeenCalledWith('owner-1');
     const defaults = store.response();
     await ctrl.insert(store.request({}, { owner: 'new-owner', name: 'Default', overrideUrl: 'https://example.com' }), defaults);
     expect(store.data.rules[2]).toMatchObject({ priority: 0, scheduleType: 'CLIENT_CLOCK', timezone: 'UTC', isActive: true });
+  });
+
+  it('applies an administrator-owned rule to the administrator channel', async () => {
+    const admin = { id: 'admin-id', role: 'admin' };
+    const channels = new ChannelCtrl();
+    const channelResponse = store.response();
+    await channels.insert(store.request({}, { name: 'screen', displayName: 'Screen', value: 'original' }, admin), channelResponse);
+    expect(channelResponse.status).toHaveBeenCalledWith(201);
+    expect(store.data.channels[0].owner).toBe(admin.id);
+
+    const ruleResponse = store.response();
+    await ctrl.insert(store.request({ id: admin.id }, {
+      owner: admin.id, name: 'Override', overrideUrl: 'https://example.com/override'
+    }, admin), ruleResponse);
+    expect(ruleResponse.status).toHaveBeenCalledWith(201);
+    expect(store.data.rules[0].owner).toBe(admin.id);
+
+    const list = store.response();
+    await ctrl.getOrderedRules(store.request({ id: admin.id }, {}, admin), list);
+    expect(list.json).toHaveBeenCalledWith({ count: 1, rules: [expect.objectContaining({ owner: admin.id })] });
+
+    const display = store.response();
+    await channels.getByNameApplyRules(store.request({ name: 'screen' }), display);
+    expect(display.json).toHaveBeenCalledWith(expect.objectContaining({
+      value: 'https://example.com/override', matchedRuleName: 'Override'
+    }));
   });
 
   it('rejects invalid rule data and forbidden owners', async () => {

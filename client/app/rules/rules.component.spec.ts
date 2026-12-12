@@ -497,7 +497,7 @@ describe('Component: Rules', () => {
     mockRuleService.getRule.mockReturnValueOnce(of(dummyRule)).mockReturnValueOnce(throwError(() => ({})));
     component['applyRouteView']('edit');
     expect(component.entry).toBe(dummyRule);
-    expect(mockRuleService.getRule).toHaveBeenCalledWith('admin', 'rule_1');
+    expect(mockRuleService.getRule).toHaveBeenCalledWith('mock-user-id', 'rule_1');
     component['applyRouteView']('edit');
     expect(component.showError).toBe('Rule not found');
     component['applyRouteView']('list');
@@ -529,15 +529,27 @@ describe('Component: Rules', () => {
     expect(component.isDaySelected(2)).toBe(true);
   });
 
-  it('uses the group administrator ID as the owner', async () => {
-    mockAuthService.currentUser.role = 'groupadmin';
+  it.each([
+    ['admin', 'mock-user-id'],
+    ['groupadmin', 'mock-user-id'],
+    ['owner-id', 'owner-id']
+  ])('uses the correct owner for %s rule operations', async (role, owner) => {
+    mockAuthService.currentUser.role = role;
+    component.listlastDate = undefined;
     component.ngOnInit();
-    expect(component.addRuleForm.controls.owner.value).toBe('mock-user-id');
+    expect(component.addRuleForm.controls.owner.value).toBe(owner);
+    expect(mockRuleService.getOrderedRules).toHaveBeenLastCalledWith(owner, undefined, undefined);
     await component.addRule();
-    expect(mockRuleService.addRule).toHaveBeenCalledWith(expect.objectContaining({ owner: 'mock-user-id' }));
+    expect(mockRuleService.addRule).toHaveBeenCalledWith(expect.objectContaining({ owner }));
+    expect(component.addRuleForm.controls.owner.value).toBe(owner);
     component.enableEditing({ ...dummyRule });
     component.editEntry(component.editRuleForm.getRawValue());
-    expect(mockRuleService.editRule).toHaveBeenCalledWith(expect.objectContaining({ owner: 'mock-user-id' }));
+    expect(mockRuleService.editRule).toHaveBeenCalledWith(expect.objectContaining({ owner }));
+    component.items = [{ ...dummyRule }, { ...dummyRule, _id: 'second', priority: 200 }];
+    await component.movePriority(1, 'up');
+    expect(mockRuleService.swapPriority).toHaveBeenCalledWith('second', 'rule_1', owner);
+    component.cancelAdding();
+    expect(component.addRuleForm.controls.owner.value).toBe(owner);
   });
 
   it('moves a rule up and does not send swaps for entries without IDs', async () => {

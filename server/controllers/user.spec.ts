@@ -94,6 +94,24 @@ describe('UserCtrl with lowdb data', () => {
     expect(refresh.json).toHaveBeenCalledWith(expect.objectContaining({ accessToken: expect.any(String), refreshToken: expect.any(String) }));
   });
 
+  it('accepts a mixed-case email and surrounding whitespace when logging in', async () => {
+    store.data.users.push(store.user({
+      email: 'member@example.com',
+      password: await bcrypt.hash('password', 4)
+    }));
+    const login = store.response();
+    await ctrl.login(store.request({}, { email: ' Member@Example.com ', password: 'password' }), login);
+    expect(login.status).toHaveBeenCalledWith(200);
+    const tokens = login.json.mock.calls[0][0] as { accessToken: string };
+    expect(jwt.verify(tokens.accessToken, 'test-access-secret')).toMatchObject({
+      user: { email: 'member@example.com' }
+    });
+
+    const wrongPassword = store.response();
+    await ctrl.login(store.request({}, { email: 'MEMBER@example.com', password: 'wrong' }), wrongPassword);
+    expect(wrongPassword.sendStatus).toHaveBeenCalledWith(403);
+  });
+
   it('rejects invalid login and refresh requests', async () => {
     store.data.users.push(store.user({ password: await bcrypt.hash('password', 4) }));
     for (const body of [{}, { email: 'missing@example.com', password: 'x' }, { email: 'user@example.com', password: 'wrong' }]) {
@@ -134,6 +152,15 @@ describe('UserCtrl with lowdb data', () => {
     const invalid = store.response();
     await ctrl.doReset(store.request({ token: 'bad' }, { password: 'new-password' }), invalid);
     expect(invalid.sendStatus).toHaveBeenCalledWith(400);
+  });
+
+  it('sends a reset for a mixed-case email using the stored address', async () => {
+    store.data.users.push(store.user({ email: 'member@example.com' }));
+    const reset = store.response();
+    await ctrl.reset(store.request({}, { email: ' Member@Example.com ', origin: 'https://example.com' }), reset);
+    expect(reset.status).toHaveBeenCalledWith(200);
+    expect(sendEmail).toHaveBeenCalledWith(expect.objectContaining({ to: 'member@example.com' }));
+    expect(store.data.users[0].resetPasswordToken).toBeTruthy();
   });
 
   it('rejects missing and invalid password reset requests', async () => {

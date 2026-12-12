@@ -112,7 +112,7 @@ login = async (req: Request, res: Response): Promise<Response> => {
       if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
         return res.sendStatus(403);
       }
-      validateEmail(email);
+      const normalizedEmail = validateEmail(email.trim()).toLowerCase();
 
       // Trim secrets to sanitize whitespace or carriage returns from env loading
       const envSecretToken = getJwtSecret('TOKEN_SECRET')?.trim();
@@ -121,7 +121,7 @@ login = async (req: Request, res: Response): Promise<Response> => {
         return res.status(500).json({ error: 'JWT secrets misconfigured' });
       }
 
-      const user = readStore(db => db.users.find(candidate => candidate.email === email));
+      const user = readStore(db => db.users.find(candidate => candidate.email === normalizedEmail));
       if (!user || !user.password) {
         return res.sendStatus(403);
       }
@@ -278,9 +278,9 @@ refresh = async (req: Request, res: Response): Promise<Response> => {
       if (typeof body.email !== 'string' || !body.email) {
         return res.sendStatus(403);
       }
-      validateEmail(body.email);
+      const normalizedEmail = validateEmail(body.email.trim()).toLowerCase();
       if (body.origin !== undefined) validateOrigin(body.origin);
-      const user = readStore(db => db.users.find(candidate => candidate.email === body.email));
+      const user = readStore(db => db.users.find(candidate => candidate.email === normalizedEmail));
       if (!user) {
         return res.sendStatus(403);
       }
@@ -300,7 +300,7 @@ refresh = async (req: Request, res: Response): Promise<Response> => {
         resetPasswordExpires: user.resetPasswordExpires
       });
 
-      this.sendResetEmail(typeof body.origin === 'string' ? body.origin : '', body.email, token);
+      this.sendResetEmail(typeof body.origin === 'string' ? body.origin : '', user.email, token);
       return res.status(200).json({});
     } catch {
       return res.sendStatus(500);
