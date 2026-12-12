@@ -71,6 +71,46 @@ describe('lowdb store', () => {
     expect(await readFile(file, 'utf8')).not.toContain('"password":"password"');
   });
 
+  it('selects from a read-only view and detaches only the result', async () => {
+    process.env.LOWDB_PATH = file;
+    process.env.APP_ADMIN_LOGIN_EMAIL = 'admin@example.com';
+    process.env.APP_ADMIN_LOGIN_PASSWORD = 'password';
+    await store.initializeStore();
+
+    const stringify = jest.spyOn(JSON, 'stringify');
+    let user;
+    try {
+      user = store.readStore(db => {
+        expect(() => Reflect.set(db.users[0], 'email', 'changed@example.com')).toThrow('read-only');
+        return db.users.find(candidate => candidate.email === 'admin@example.com');
+      });
+      expect(stringify).toHaveBeenCalledTimes(1);
+      expect(stringify.mock.calls[0][0]).toMatchObject({ email: 'admin@example.com' });
+    } finally {
+      stringify.mockRestore();
+    }
+
+    expect(user).toBeDefined();
+    user!.email = 'changed@example.com';
+    user!.tags.push('changed');
+    expect(store.readStore(db => db.users[0])).toMatchObject({ email: 'admin@example.com', tags: [] });
+    expect(store.readStore(db => db.users.find(candidate => candidate.email === 'missing@example.com'))).toBeUndefined();
+    expect(store.readStore(db => db.users.length)).toBe(1);
+    expect(store.readStore(() => null)).toBeNull();
+    expect(() => store.readStore(async () => 1)).toThrow('must be synchronous');
+    const previous = store.readStore(db => db.users[0]);
+    await store.writeStore(db => {
+      db.users[0].tags.push('new');
+      db.users.push({ ...db.users[0], _id: 'second', email: 'second@example.com' });
+    });
+    expect(previous.tags).toEqual([]);
+    expect(store.readStore(db => db.users[0].tags)).toEqual(['new']);
+    const sorted = store.readStore(db => db.users.filter(() => true).sort((a, b) => b.email.localeCompare(a.email)));
+    expect(sorted.map(entry => entry.email)).toEqual(['second@example.com', 'admin@example.com']);
+    sorted[0].tags.push('local');
+    expect(store.readStore(db => db.users[1].tags)).toEqual(['new']);
+  });
+
   it('serializes writes, persists changes and rolls back failed updates', async () => {
     process.env.LOWDB_PATH = file;
     process.env.APP_ADMIN_LOGIN_EMAIL = 'admin@example.com';
