@@ -153,9 +153,7 @@ export class RulesComponent extends BaseTableComponent<Rule> implements OnInit {
   editIsActive = new FormControl<boolean>(true, { nonNullable: true });
 
   override ngOnInit(): void {
-    const initialOwner = this.auth.currentUser.role !== 'groupadmin'
-      ? this.auth.currentUser.role
-      : this.auth.currentUser.id?.toString() ?? '';
+    const initialOwner = this.getOwnerId();
 
     this.addRuleForm = new FormGroup({
       addName: this.addName,
@@ -274,10 +272,7 @@ export class RulesComponent extends BaseTableComponent<Rule> implements OnInit {
   }
 
   private loadExistingTags(): void {
-    let id = this.auth.currentUser.id?.toString();
-    if (this.auth.currentUser.role !== 'admin' && this.auth.currentUser.role !== 'groupadmin') {
-      id = this.auth.currentUser.role;
-    }
+    const id = this.getOwnerId();
     if (!id) return;
 
     this.userService.getDropdownTags(id).subscribe({
@@ -367,10 +362,7 @@ export class RulesComponent extends BaseTableComponent<Rule> implements OnInit {
   }
 
   protected override fetchAll(): void {
-    let id = this.auth.currentUser.id?.toString();
-    if (this.auth.currentUser.role !== 'admin' && this.auth.currentUser.role !== 'groupadmin') {
-      id = this.auth.currentUser.role;
-    }
+    const id = this.getOwnerId();
     if (!id) return;
 
     const params = this.term ? { term: this.term } : undefined;
@@ -451,9 +443,7 @@ export class RulesComponent extends BaseTableComponent<Rule> implements OnInit {
       this.items.unshift(newRule);
       this.total += 1;
       
-      const nextOwner = this.auth.currentUser.role !== 'groupadmin' 
-        ? this.auth.currentUser.role 
-        : this.auth.currentUser.id?.toString() ?? '';
+      const nextOwner = this.getOwnerId();
         
       this.addRuleForm.reset({ 
         addMatchStrategy: 'ANY', 
@@ -502,9 +492,7 @@ export class RulesComponent extends BaseTableComponent<Rule> implements OnInit {
       return;
     }
     this.showError = undefined;
-    const fallbackOwner = this.auth.currentUser.role !== 'groupadmin' 
-      ? this.auth.currentUser.role 
-      : this.auth.currentUser.id?.toString() ?? '';
+    const fallbackOwner = this.getOwnerId();
 
     this.addRuleForm.reset({ 
       addMatchStrategy: 'ANY', 
@@ -599,9 +587,8 @@ export class RulesComponent extends BaseTableComponent<Rule> implements OnInit {
   }
 
   private getOwnerId(): string {
-    return this.auth.currentUser.role !== 'groupadmin'
-      ? this.auth.currentUser.role ?? ''
-      : this.auth.currentUser.id?.toString() ?? '';
+    const { id, role } = this.auth.currentUser;
+    return role === 'admin' || role === 'groupadmin' ? id ?? '' : role ?? '';
   }
 
   private returnToList(): void {
@@ -641,9 +628,7 @@ export class RulesComponent extends BaseTableComponent<Rule> implements OnInit {
     this.entry.tags = formValue.editTags;
     this.entry.notes = formValue.editNotes;
 
-    this.entry.owner = this.auth.currentUser.role !== 'groupadmin' 
-      ? this.auth.currentUser.role
-      : this.auth.currentUser.id?.toString() ?? '';
+    this.entry.owner = this.getOwnerId();
     
     this.setSearchField(this.entry);
     this.entry.updatedAt = new Date().toISOString();
@@ -689,7 +674,7 @@ export class RulesComponent extends BaseTableComponent<Rule> implements OnInit {
     const ruleA = this.items[index];
     const ruleB = this.items[targetIndex];
     
-    const ownerId = this.auth.currentUser.id?.toString() ?? '';
+    const ownerId = this.getOwnerId();
 
     if (!ruleA._id || !ruleB._id) return;
 
