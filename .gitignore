@@ -14,7 +14,6 @@
 *.launch
 .settings/
 .angular/
-.github/
 
 # misc
 /.angular/cache
