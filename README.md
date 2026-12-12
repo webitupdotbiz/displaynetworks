@@ -10,7 +10,7 @@
    - Run `setup-server.sh` script to set up server.
    - This configures:
      - Nginx with HTTPS via Let's Encrypt
-     - MongoDB
+     - A local lowdb JSONL database
      - The Express API backend
      - PM2 process manager
      - Admin user
@@ -40,8 +40,8 @@
 
 ## 🛠️ Tech Stack
 
-This project uses the [MEAN stack](https://en.wikipedia.org/wiki/MEAN_(software_bundle)):
-* **Database:** [MongoDB](https://www.mongodb.com) with [Mongoose.js](http://www.mongoosejs.com)
+This project uses:
+* **Database:** [lowdb](https://github.com/typicode/lowdb), stored as a local JSONL file
 * **Backend:** [Node.js](https://nodejs.org) + [Express.js](http://expressjs.com)
 * **Frontend:** [Angular 2+](https://angular.io) with [Angular CLI](https://cli.angular.io)
 * **UI & Styling:** [Bootstrap 5](http://www.getbootstrap.com) & [Font Awesome](http://fontawesome.io)
@@ -54,8 +54,7 @@ This project uses the [MEAN stack](https://en.wikipedia.org/wiki/MEAN_(software_
 ### Prerequisites
 
 Ensure you have the following installed locally:
-* [Node.js](https://nodejs.org) (v18+ recommended)
-* [MongoDB Community Server](https://www.mongodb.com/try/download/community)
+* [Node.js](https://nodejs.org) (use the version in `.nvmrc`)
 * [Angular CLI](https://cli.angular.io):
   ```bash
   npm i -g @angular/cli
@@ -76,14 +75,29 @@ Ensure you have the following installed locally:
 
 ### Running Locally
 
-Ensure your local MongoDB daemon is running, or let the `dev` command initialize it:
+Copy `.env.example` to `.env-dev` and set `TOKEN_SECRET`,
+`REFRESH_TOKEN_SECRET`, `APP_ADMIN_LOGIN_EMAIL`, and
+`APP_ADMIN_LOGIN_PASSWORD`. The first startup creates the administrator only
+when the database file does not exist. Keep these values private.
+
+lowdb 8 requires Node.js 26 or newer. `LOWDB_PATH` defaults to
+`data/displaynetworks.jsonl`. The file contains password
+hashes and other sensitive user information. Keep it private and use only one
+server process per file.
+
+The server installer creates the first administrator using the prompted email
+and password. Setup values cannot contain double quotes, newlines, or literal
+`\n` or `\r` sequences. Run `bash /usr/local/bin/dnbackup` to upload a lowdb
+snapshot and configuration, and `bash /usr/local/bin/dnrestore` to restore a
+new-format snapshot while retaining the previous database file.
+Backups contain sensitive data and must be kept private.  The installer's `restore` and `recover` modes restore before
+starting the server; `recover` also restores configuration from the backup.
 
 ```bash
 npm run dev
 ```
 
 This runs `concurrently` to execute:
-* MongoDB service (`mongod`)
 * Angular CLI dev server with proxy settings (`ng serve --proxy-config proxy.conf.json --open`)
 * TypeScript watch compilation for Express (`tsc -w -p server`)
 * Nodemon backend supervisor (`nodemon dist/server/app.js`)

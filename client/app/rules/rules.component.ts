@@ -281,8 +281,8 @@ export class RulesComponent extends BaseTableComponent<Rule> implements OnInit {
     if (!id) return;
 
     this.userService.getDropdownTags(id).subscribe({
-      next: (res: any) => {
-        const extractedTags = Array.isArray(res) ? res : (res?.tags || res?.data || []);
+      next: (res) => {
+        const extractedTags = res.tags;
         this.allExistingTags = Array.from(
           new Set(
             extractedTags

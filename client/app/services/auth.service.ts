@@ -5,12 +5,11 @@ import { JwtHelperService } from '@auth0/angular-jwt';
 import { fromEvent, merge, Subscription, timer } from 'rxjs';
 import { map } from 'rxjs/operators';
 import { UserService } from '../services/user.service';
-import { ObjectId } from 'bson';
 
 export interface SavedUser {
-  id: ObjectId | undefined;
+  id: string | undefined;
   // Optional compatibility field when other parts use `_id`
-  _id?: ObjectId | undefined;
+  _id?: string | undefined;
   email: string;
   role: string;
 }
@@ -188,12 +187,19 @@ export class AuthService {
     this.router.navigate(['/_login']);
   }
 
-  decodeUserFromToken(token: string) {
+  decodeUserFromToken(token: string): SavedUser | undefined {
     if (!token) return undefined;
-    return this.jwtHelper.decodeToken(token).user;
+    const decoded: unknown = this.jwtHelper.decodeToken(token);
+    if (!decoded || typeof decoded !== 'object' || !('user' in decoded) ||
+        !decoded.user || typeof decoded.user !== 'object') return undefined;
+    const user = decoded.user;
+    if (!('id' in user) || typeof user.id !== 'string' ||
+        !('email' in user) || typeof user.email !== 'string' ||
+        !('role' in user) || typeof user.role !== 'string') return undefined;
+    return { id: user.id, email: user.email, role: user.role };
   }
 
-  setCurrentUser(decodedUser: SavedUser) {
+  setCurrentUser(decodedUser: SavedUser | undefined) {
     if (!decodedUser) return;
     this.loggedIn = true;
     this.currentUser.id = decodedUser.id;

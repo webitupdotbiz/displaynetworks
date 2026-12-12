@@ -3,7 +3,6 @@ import { HttpClient, HttpHeaders } from '@angular/common/http';
 
 import { Observable, of, map, catchError } from 'rxjs';
 import { Entry } from '../entry';
-import { ObjectId } from 'bson';
 export interface ChannelData {
   count: number;
   channels: Entry[];
@@ -13,7 +12,7 @@ export interface ChannelData {
 export class ChannelService {
   private http = inject(HttpClient);
 
-  getChannels(id: string, lastId: ObjectId | undefined, params: any): Observable<ChannelData> {
+  getChannels(id: string, lastId: string | undefined, params?: { term: string }): Observable<ChannelData> {
     const value = localStorage.getItem('token');
     const  token = (value && typeof value === 'string') ? value : '';
     const options = {
@@ -24,26 +23,26 @@ export class ChannelService {
     return this.http.get<ChannelData>('/_api/user/' + id + '/channels', paramsObj);
   }
 
-  count(id: ObjectId): Observable<any> {
+  count(id: string | undefined): Observable<number> {
     const value = localStorage.getItem('token');
     const  token = (value && typeof value === 'string') ? value : '';
     const options = {
       headers: new HttpHeaders({ 'Content-Type': 'application/json', 'charset': 'UTF-8', "x-access-token": token })
     };
-    if (id) return this.http.get('/_api/user/' + id + '/channels/count', options);
-    return this.http.get('/_api/channels/count', options);
+    if (id) return this.http.get<number>('/_api/user/' + id + '/channels/count', options);
+    return this.http.get<number>('/_api/channels/count', options);
   }
 
-  addEntry(entry: Entry): Observable<any> {
+  addEntry(entry: Entry): Observable<Entry> {
     const value = localStorage.getItem('token');
     const  token = (value && typeof value === 'string') ? value : '';
     const options = {
       headers: new HttpHeaders({ 'Content-Type': 'application/json', 'charset': 'UTF-8', "x-access-token": token })
     };
-    return this.http.post('/_api/channels', JSON.stringify(entry), options);
+    return this.http.post<Entry>('/_api/channels', JSON.stringify(entry), options);
   }
 
-  getEntry(id: ObjectId): Observable<Entry> {
+  getEntry(id: string): Observable<Entry> {
     const value = localStorage.getItem('token');
     const token = (value && typeof value === 'string') ? value : '';
     const options = {
@@ -52,22 +51,22 @@ export class ChannelService {
     return this.http.get<Entry>(`/_api/channels/${id}`, options);
   }
 
-  editEntry(entry: Entry): Observable<any> {
+  editEntry(entry: Entry): Observable<{ message: string }> {
     const value = localStorage.getItem('token');
     const  token = (value && typeof value === 'string') ? value : '';
     const options = {
       headers: new HttpHeaders({ 'Content-Type': 'application/json', 'charset': 'UTF-8', "x-access-token": token })
     };
-    return this.http.put(`/_api/channels/${entry._id}`, JSON.stringify(entry), options);
+    return this.http.put<{ message: string }>(`/_api/channels/${entry._id}`, JSON.stringify(entry), options);
   }
 
-  deleteEntry(entry: Entry): Observable<any> {
+  deleteEntry(entry: Entry): Observable<{ message: string }> {
     const value = localStorage.getItem('token');
     const  token = (value && typeof value === 'string') ? value : '';
     const options = {
       headers: new HttpHeaders({ 'Content-Type': 'application/json', 'charset': 'UTF-8', "x-access-token": token })
     };
-    return this.http.delete(`/_api/channels/${entry._id}`, options);
+    return this.http.delete<{ message: string }>(`/_api/channels/${entry._id}`, options);
   }
 
   getByName(name: string): Observable<Entry> {

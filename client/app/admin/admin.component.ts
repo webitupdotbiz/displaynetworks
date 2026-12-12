@@ -14,7 +14,6 @@ import { NavLinksComponent } from '../shared/nav-links/nav-links.component';
 import { NavbarBrandComponent } from '../shared/navbar-brand/navbar-brand.component';
 import { AppConfirmModal } from '../shared/confirm-modal/confirm-modal.component';
 import { firstValueFrom } from 'rxjs';
-import { ObjectId } from 'bson';
 import { ThemeService } from '../services/theme.service';
 import { BaseTableComponent } from '../shared/base-table.component';
 
@@ -33,12 +32,12 @@ export class AdminComponent extends BaseTableComponent<UserType> implements OnIn
 
   origin = window.location.origin;
   host = window.location.host;
-  tags: String[] = [];
+  tags: string[] = [];
   fullscreen = undefined;
   savedUser: UserType | undefined;
-  savedTags: String[] = [];
+  savedTags: string[] = [];
   user: UserType | undefined;
-  viewId = new ObjectId();
+  viewId = '';
   private userService = inject(UserService);
   public auth = inject(AuthService);
   private formBuilder = inject(UntypedFormBuilder);
@@ -117,11 +116,7 @@ export class AdminComponent extends BaseTableComponent<UserType> implements OnIn
         this.showError = 'User not found';
         return;
       }
-      if (!ObjectId.isValid(userId)) {
-        this.showError = 'User not found';
-        return;
-      }
-      this.userService.getUser({ _id: new ObjectId(userId) }).subscribe({
+      this.userService.getUser({ _id: userId }).subscribe({
         next: user => this.openEditForm(user),
         error: error => this.showError = error?.error?.error ?? 'User not found'
       });
@@ -264,7 +259,7 @@ export class AdminComponent extends BaseTableComponent<UserType> implements OnIn
     this.urlInputAdd = 'url';
     this.view = 'list';
     this.user = undefined;
-    this.viewId = new ObjectId();
+    this.viewId = '';
     setTimeout(() => {
       window.scrollTo(0, this.vscrollPosition);
       this.vscrollTrack = true;
@@ -308,7 +303,7 @@ export class AdminComponent extends BaseTableComponent<UserType> implements OnIn
     this.savedUser = undefined;
     this.view = 'list';
     this.user = undefined;
-    this.viewId = new ObjectId();
+    this.viewId = '';
     setTimeout(() => {
         window.scrollTo(0, this.vscrollPosition);
         this.vscrollTrack = true;

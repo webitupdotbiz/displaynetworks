@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
+exec 3>&1 4>&2 5<&0
+
 APP_DIR=/var/www/displaynetworks
 TARGET_CLEANUP_DIR=""
 SUDOERS_FILE=""
@@ -58,10 +60,10 @@ ask_var() {
     local input=""
     while [[ -z "$input" ]]; do
         if [[ -n "$default_value" ]]; then
-            read -r -p "$prompt_text [$default_value]: " input <&3
+            read -r -p "$prompt_text [$default_value]: " input <&5
             input="${input:-$default_value}"
         else
-            read -r -p "$prompt_text (Required): " input <&3
+            read -r -p "$prompt_text (Required): " input <&5
         fi
 
         if [[ -z "$input" ]]; then
@@ -70,10 +72,6 @@ ask_var() {
     done
 
     export "$var_name"="$input"
-}
-
-urlencode() {
-    python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
 }
 
 if [ "$(id -u)" -ne "0" ]; then
@@ -171,11 +169,9 @@ if [ "$RECOVER" = true ]; then
     ask_var "BACKUP_PASSWORD" "Backup Password" ""
 
     apt-get update -y
-    apt_install gnupg curl zip rclone
+    apt_install gnupg curl zip unzip rclone python3
 
-    TARGET_CLEANUP_DIR="/tmp/install_restore_stage_$(date +%s)"
-    mkdir -p "$TARGET_CLEANUP_DIR" || exit 1
-    chmod 700 "$TARGET_CLEANUP_DIR"
+    TARGET_CLEANUP_DIR=$(mktemp -d)
 
     OBSCURED_PASS=$(rclone obscure "$BACKUP_PASSWORD" 2>/dev/null) || {
         echo "error: failed to process backup password." >&2
@@ -200,16 +196,35 @@ if [ "$RECOVER" = true ]; then
     fi
 
     rclone --config /dev/null copy "myremote:$LATEST_BACKUP" "$TARGET_CLEANUP_DIR" -q || exit 1
-    unzip -oq "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" -d "$TARGET_CLEANUP_DIR" || exit 1
-
-    if [ -f "$TARGET_CLEANUP_DIR/app.env" ]; then
-        set -a
-        source "$TARGET_CLEANUP_DIR/app.env"
-        set +a
-    else
-        echo "error: app.env not found in backup archive." >&2
+    if ! unzip -tq "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" >/dev/null ||
+       ! unzip -p "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" format.txt | grep -qx 'displaynetworks-lowdb-v2' ||
+       ! unzip -p "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" app.env > "$TARGET_CLEANUP_DIR/app.env"; then
+        echo "error: invalid or unsupported lowdb backup archive." >&2
         exit 1
     fi
+    python3 - "$TARGET_CLEANUP_DIR/app.env" "$TARGET_CLEANUP_DIR/env-values" <<'PY'
+import sys
+
+allowed = {
+    'DOMAIN', 'TOKEN_SECRET', 'REFRESH_TOKEN_SECRET', 'APP_ADMIN_LOGIN_EMAIL',
+    'APP_ADMIN_LOGIN_PASSWORD', 'APP_USER', 'APP_PASSWORD', 'SEND_EMAIL_HOST',
+    'SEND_EMAIL_PORT', 'SEND_EMAIL_NAME', 'SEND_EMAIL_ADDRESS', 'SEND_EMAIL_PASSWORD',
+    'BACKUP_TYPE', 'BACKUP_HOST', 'BACKUP_USER', 'BACKUP_PASSWORD',
+    'BACKUP_FREQUENCY', 'BACKUP_RETENTION',
+}
+with open(sys.argv[1], encoding='utf-8') as source, open(sys.argv[2], 'wb') as output:
+    for line in source:
+        key, separator, value = line.rstrip('\n').partition('=')
+        if not separator or key not in allowed:
+            continue
+        if len(value) < 2 or value[0] != '"' or value[-1] != '"':
+            raise ValueError(f'Invalid backup environment value: {key}')
+        output.write(key.encode() + b'\0' + value[1:-1].encode() + b'\0')
+PY
+    while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+        printf -v "$key" '%s' "$value"
+        export "$key"
+    done < "$TARGET_CLEANUP_DIR/env-values"
 else
     ask_var "DOMAIN" "Enter Domain" ""
     ask_var "TOKEN_SECRET" "Enter Token Secret" "$(openssl rand -hex 32)"
@@ -218,13 +233,6 @@ else
     ask_var "APP_ADMIN_LOGIN_PASSWORD" "Admin Login Password" ""
     ask_var "APP_USER" "App Username" "dnu"
     ask_var "APP_PASSWORD" "App User Password" ""
-    ask_var "MONGODB_SIZE" "MongoDB Disk Allocation" "2G"
-    ask_var "MONGODB_ADMIN_USER" "Mongo Admin User" "madmin"
-    ask_var "MONGODB_ADMIN_PASSWORD" "Mongo Admin Password" ""
-    ask_var "MONGODB_DNUSER" "Mongo App User" "dnuser"
-    ask_var "MONGODB_DNUSER_PASSWORD" "Mongo App Password" ""
-    ask_var "MONGODB_BACKUP_USER" "Mongo Backup User" "mbackup"
-    ask_var "MONGODB_BACKUP_PASSWORD" "Mongo Backup Password" ""
     ask_var "SEND_EMAIL_HOST" "Send Email Host" ""
     ask_var "SEND_EMAIL_PORT" "Send Email Port" "465"
     ask_var "SEND_EMAIL_NAME" "Send Email Name" ""
@@ -239,12 +247,23 @@ else
 fi
 
 PORT=3000
+export PORT LOWDB_PATH="$APP_DIR/data/displaynetworks.jsonl"
 
-TOTAL_STEPS=17
+# Reject values that dotenv cannot preserve in the double-quoted format.
+for key in PORT DOMAIN TOKEN_SECRET REFRESH_TOKEN_SECRET APP_ADMIN_LOGIN_EMAIL \
+    APP_ADMIN_LOGIN_PASSWORD APP_USER APP_PASSWORD LOWDB_PATH SEND_EMAIL_HOST \
+    SEND_EMAIL_PORT SEND_EMAIL_NAME SEND_EMAIL_ADDRESS SEND_EMAIL_PASSWORD \
+    BACKUP_TYPE BACKUP_HOST BACKUP_USER BACKUP_PASSWORD BACKUP_FREQUENCY BACKUP_RETENTION; do
+    value=${!key:?Missing required setup value}
+    if [[ "$value" == *\"* || "$value" == *$'\n'* || "$value" == *$'\r'* ||
+          "$value" == *'\n'* || "$value" == *'\r'* ]]; then
+        echo "Error: $key contains characters unsupported by the environment file." >&2
+        exit 1
+    fi
+done
+
+TOTAL_STEPS=12
 CURRENT_STEP=0
-
-# Preserve original stdout and stderr descriptors before silent redirection
-exec 3>&1 4>&2
 
 show_progress() {
     CURRENT_STEP=$((CURRENT_STEP + 1))
@@ -271,70 +290,7 @@ mkdir -p "$APP_DIR"
 apt-get update -y
 
 show_progress
-apt_install gnupg curl python3 zip rclone
-
-show_progress
-curl -fsSL https://pgp.mongodb.com/server-8.0.asc | gpg -o /usr/share/keyrings/mongodb-server-8.0.gpg --dearmor --yes
-echo "deb [ signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] http://repo.mongodb.org/apt/debian bookworm/mongodb-org/8.0 main" > /etc/apt/sources.list.d/mongodb-org-8.0.list
-
-show_progress
-apt update
-apt_install mongodb-org mongodb-database-tools
-systemctl start mongod
-systemctl enable mongod
-
-apt_install xfsprogs
-fallocate -l "$MONGODB_SIZE" /mnt/mongodb.xfs
-mkfs.xfs /mnt/mongodb.xfs
-mkdir -p /mnt/mongodb
-mount -o loop /mnt/mongodb.xfs /mnt/mongodb
-systemctl stop mongod
-
-rm -rf /var/lib/mongodb
-mkdir -p /mnt/mongodb/data
-ln -s /mnt/mongodb/data /var/lib/mongodb
-chown -R mongodb:mongodb /mnt/mongodb/data
-
-FSTAB_ENTRY="/mnt/mongodb.xfs /mnt/mongodb xfs loop 0 0"
-echo "$FSTAB_ENTRY" >> /etc/fstab
-systemctl start mongod
-
-show_progress
-sleep 5
-
-if systemctl is-active --quiet mongod; then
-  echo "MongoDB is running."
-else
-  echo "MongoDB is not running."
-fi
-
-show_progress
-mongosh --quiet <<EOF
-use admin;
-db.createUser({
-user: "$MONGODB_ADMIN_USER",
-pwd: "$MONGODB_ADMIN_PASSWORD",
-roles: [{ role: "root", db: "admin" }]
-});
-
-db.createUser({
-user: "$MONGODB_BACKUP_USER",
-pwd: "$MONGODB_BACKUP_PASSWORD",
-roles: [{ role: "backup", db: "admin" }]
-});
-
-db.createUser({
-user: "$MONGODB_DNUSER",
-pwd: "$MONGODB_DNUSER_PASSWORD",
-roles: [{ role: "readWrite", db: "displaynetworks" }]
-});
-EOF
-
-MONGODB_CONF="/etc/mongod.conf"
-sed -i '/security:/d' "$MONGODB_CONF" 
-sed -i '$a\security:\n  authorization: enabled' "$MONGODB_CONF"
-
-systemctl restart mongod
+apt_install gnupg curl python3 zip unzip wget rclone
 
 show_progress
 mkdir -p /var/www/html
@@ -493,42 +449,27 @@ cat <<EOF > /etc/logrotate.d/nginx
 EOF
 
 show_progress
-MONGODB_DNUSER_PASSWORD_ENC=$(urlencode "$MONGODB_DNUSER_PASSWORD")
-MONGODB_BACKUP_PASSWORD_ENC=$(urlencode "$MONGODB_BACKUP_PASSWORD")
-MONGODB_ADMIN_PASSWORD_ENC=$(urlencode "$MONGODB_ADMIN_PASSWORD")
+umask 077
+python3 - "$APP_DIR/.env-prod" <<'PY'
+import os
+import sys
 
-cat <<EOF > "$APP_DIR/.env-prod"
-PORT="$PORT"
-DOMAIN=$DOMAIN
-TOKEN_SECRET="$TOKEN_SECRET"
-REFRESH_TOKEN_SECRET="$REFRESH_TOKEN_SECRET"
-APP_ADMIN_LOGIN_EMAIL="$APP_ADMIN_LOGIN_EMAIL"
-APP_ADMIN_LOGIN_PASSWORD="$APP_ADMIN_LOGIN_PASSWORD"
-APP_USER="$APP_USER"
-APP_PASSWORD="$APP_PASSWORD"
-MONGODB_SIZE="$MONGODB_SIZE"
-MONGODB_ADMIN_USER="$MONGODB_ADMIN_USER"
-MONGODB_ADMIN_PASSWORD="$MONGODB_ADMIN_PASSWORD"
-MONGODB_DNUSER="$MONGODB_DNUSER"
-MONGODB_DNUSER_PASSWORD="$MONGODB_DNUSER_PASSWORD"
-MONGODB_BACKUP_USER="$MONGODB_BACKUP_USER"
-MONGODB_BACKUP_PASSWORD="$MONGODB_BACKUP_PASSWORD"
-MONGODB_URI="mongodb://$MONGODB_DNUSER:$MONGODB_DNUSER_PASSWORD_ENC@localhost:27017/displaynetworks?authSource=admin"
-MONGODB_BACKUP_URI="mongodb://$MONGODB_BACKUP_USER:$MONGODB_BACKUP_PASSWORD_ENC@localhost:27017/?authSource=admin"
-MONGODB_ADMIN_URI="mongodb://$MONGODB_ADMIN_USER:$MONGODB_ADMIN_PASSWORD_ENC@localhost:27017/?authSource=admin"
-SEND_EMAIL_HOST="$SEND_EMAIL_HOST"
-SEND_EMAIL_PORT="$SEND_EMAIL_PORT"
-SEND_EMAIL_NAME="$SEND_EMAIL_NAME"
-SEND_EMAIL_ADDRESS="$SEND_EMAIL_ADDRESS"
-SEND_EMAIL_PASSWORD="$SEND_EMAIL_PASSWORD"
-BACKUP_TYPE="$BACKUP_TYPE"
-BACKUP_HOST="$BACKUP_HOST"
-BACKUP_USER="$BACKUP_USER"
-BACKUP_PASSWORD="$BACKUP_PASSWORD"
-BACKUP_FREQUENCY="$BACKUP_FREQUENCY"
-BACKUP_RETENTION="$BACKUP_RETENTION"
-EOF
-chmod 600 "$APP_DIR/.env-prod"
+keys = (
+    'PORT', 'DOMAIN', 'TOKEN_SECRET', 'REFRESH_TOKEN_SECRET',
+    'APP_ADMIN_LOGIN_EMAIL', 'APP_ADMIN_LOGIN_PASSWORD', 'APP_USER', 'APP_PASSWORD',
+    'LOWDB_PATH', 'SEND_EMAIL_HOST', 'SEND_EMAIL_PORT', 'SEND_EMAIL_NAME',
+    'SEND_EMAIL_ADDRESS', 'SEND_EMAIL_PASSWORD', 'BACKUP_TYPE', 'BACKUP_HOST',
+    'BACKUP_USER', 'BACKUP_PASSWORD', 'BACKUP_FREQUENCY', 'BACKUP_RETENTION',
+)
+values = [(key, os.environ[key]) for key in keys]
+for key, value in values:
+    if any(part in value for part in ('"', '\n', '\r', '\\n', '\\r')):
+        raise ValueError(f'{key} contains characters unsupported by the environment file')
+with open(sys.argv[1], 'x', encoding='utf-8') as output:
+    for key, value in values:
+        output.write(f'{key}="{value}"\n')
+PY
+umask 022
 
 show_progress
 useradd -m -s /bin/bash "$APP_USER" || true
@@ -549,29 +490,58 @@ if [ "$RECOVER" = true ]; then
 fi
 
 show_progress
-sudo -i -u "$APP_USER" APP_DIR="$APP_DIR" PORT="$PORT" APP_ADMIN_LOGIN_EMAIL="$APP_ADMIN_LOGIN_EMAIL" APP_ADMIN_LOGIN_PASSWORD="$APP_ADMIN_LOGIN_PASSWORD" BACKUP_FREQUENCY="$BACKUP_FREQUENCY" APP_USER="$APP_USER" bash << EOF
+sudo -i -u "$APP_USER" APP_DIR="$APP_DIR" PORT="$PORT" BACKUP_FREQUENCY="$BACKUP_FREQUENCY" APP_USER="$APP_USER" RECOVER="$RECOVER" RESTORE="$RESTORE" TARGET_CLEANUP_DIR="$TARGET_CLEANUP_DIR" LATEST_BACKUP="${LATEST_BACKUP:-}" bash << 'EOF'
 set -e
 
 cd "$APP_DIR"
 
 curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/HEAD/install.sh | bash
 
-export NVM_DIR="\$HOME/.nvm"
-[ -s "\$NVM_DIR/nvm.sh" ] && . "\$NVM_DIR/nvm.sh"
-[ -s "\$NVM_DIR/bash_completion" ] && . "\$NVM_DIR/bash_completion"
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+[ -s "$NVM_DIR/bash_completion" ] && . "$NVM_DIR/bash_completion"
 
-LATEST_ZIP_URL=\$(curl -s https://api.github.com/repos/webitupdotbiz/displaynetworks/releases/latest | grep "browser_download_url.*displaynetworks.zip" | cut -d '"' -f 4)
+LATEST_ZIP_URL=$(curl -s https://api.github.com/repos/webitupdotbiz/displaynetworks/releases/latest | grep "browser_download_url.*displaynetworks.zip" | cut -d '"' -f 4)
 
-wget -O app.zip "\$LATEST_ZIP_URL"
+wget -O app.zip "$LATEST_ZIP_URL"
 unzip -o app.zip
 rm -f app.zip
+
+if [ ! -f dist/server/store.js ] ||
+   ! grep -q 'displaynetworks-lowdb-v2' sys/restore.sh ||
+   ! grep -q 'displaynetworks-lowdb-v2' sys/backup.sh ||
+   [ ! -f sys/load-env.sh ]; then
+    echo "Error: the latest release does not support lowdb setup and backups. Publish a compatible release first." >&2
+    exit 1
+fi
 
 nvm install
 nvm use
 
 npm ci --omit=dev
 
-NODE_ENV=production node sys/create-admin.js --email "$APP_ADMIN_LOGIN_EMAIL" --password "$APP_ADMIN_LOGIN_PASSWORD" --role admin
+if [ -e "$APP_DIR/data/displaynetworks.json" ]; then
+    echo "Error: existing lowdb 7 JSON data is not supported; fresh installations only." >&2
+    exit 1
+fi
+
+if [ "$RECOVER" = true ]; then
+    bash sys/restore.sh --offline -file "$TARGET_CLEANUP_DIR/$LATEST_BACKUP"
+elif [ "$RESTORE" = true ]; then
+    bash sys/restore.sh --offline -latest
+else
+    if [ -e "$APP_DIR/data/displaynetworks.jsonl" ]; then
+        echo "Error: lowdb data already exists; refusing to overwrite or reuse it during fresh installation." >&2
+        exit 1
+    fi
+    NODE_ENV=production node --input-type=module -e "
+      import 'dotenv/config';
+      import dotenv from 'dotenv';
+      import { initializeStore } from './dist/server/store.js';
+      dotenv.config({ path: '.env-prod' });
+      await initializeStore();
+    "
+fi
 
 cat <<EOC > pm2.config.cjs
 module.exports = {
@@ -594,10 +564,10 @@ npm install -g pm2
 pm2 start pm2.config.cjs
 pm2 save
 
-sudo env PATH="\$PATH:\$NVM_BIN" "\$NVM_BIN/pm2" startup systemd -u "$APP_USER" --hp "/home/$APP_USER"
+sudo env PATH="$PATH:$NVM_BIN" "$NVM_BIN/pm2" startup systemd -u "$APP_USER" --hp "/home/$APP_USER"
 
 NEW_JOB="$BACKUP_FREQUENCY /bin/bash $APP_DIR/sys/backup.sh"
-(crontab -l 2>/dev/null | grep -v "sys/backup.sh" || true; echo "\$NEW_JOB") | crontab -
+(crontab -l 2>/dev/null | grep -v "sys/backup.sh" || true; echo "$NEW_JOB") | crontab -
 
 EOF
 
@@ -635,30 +605,11 @@ APT::Periodic::AutocleanInterval "7";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
 
-show_progress
-RESTORE_ERROR=""
-if [ "$RESTORE" = true ] || [ "$RECOVER" = true ]; then
-    RESTORE_SCRIPT="$APP_DIR/sys/restore.sh"
-    RESTORE_ERROR=""
-
-    if [ -f "$RESTORE_SCRIPT" ]; then
-        if [ "$RECOVER" = true ]; then
-            "$RESTORE_SCRIPT" -file "$TARGET_CLEANUP_DIR/database.gz" || RESTORE_ERROR="Warning: Data restoration script encountered an error."
-        else
-            "$RESTORE_SCRIPT" -latest || RESTORE_ERROR="Warning: Data restoration script encountered an error."
-        fi
-    else
-        RESTORE_ERROR="Error: Restore script not found at $RESTORE_SCRIPT"
-    fi
-fi
-
 rm -f "$ERR_LOG"
 printf "\r\033[K\033[32m[========================================]\033[0m 100%%\n\n" >&3
 
 # Restore standard outputs for final display
 exec 1>&3 2>&4
-
-[[ -n "$RESTORE_ERROR" ]] && echo "$RESTORE_ERROR" >&2
 
 echo "[----------------------------------------]"
 echo "    Display Networks Server is Ready"

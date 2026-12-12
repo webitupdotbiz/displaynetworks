@@ -2,15 +2,18 @@ import { jest, describe, it, expect, beforeEach, afterEach } from '@jest/globals
 import http from 'node:http';
 import request from 'supertest';
 
-const mockConnectToMongo = jest.fn<() => Promise<void>>();
+const mockInitializeStore = jest.fn<() => Promise<void>>();
 const mockStartChannelSocketServer = jest.fn<(server: http.Server) => void>();
 const mockNotifyChannelChanged = jest.fn<(channelId: string) => Promise<void>>();
 const mockNotifyUserStatusChanged = jest.fn<(userId: string, status: string) => Promise<void>>();
 const mockNotifyOwnerChanged = jest.fn<(channelId: string, ownerId: string) => Promise<void>>();
 
-jest.unstable_mockModule('./mongo.js', () => ({
+jest.unstable_mockModule('./store.js', () => ({
   __esModule: true,
-  connectToMongo: mockConnectToMongo,
+  initializeStore: mockInitializeStore,
+  readStore: jest.fn(),
+  writeStore: jest.fn(),
+  newId: jest.fn(),
 }));
 
 jest.unstable_mockModule('./services/channel.socket.js', () => ({
@@ -25,6 +28,7 @@ const { default: app, main } = await import('./app.js');
 
 describe('server app', () => {
   const originalEnv = process.env;
+  const originalExitCode = process.exitCode;
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -37,6 +41,8 @@ describe('server app', () => {
 
   afterEach(() => {
     process.env = originalEnv;
+    process.exitCode = originalExitCode;
+    jest.restoreAllMocks();
   });
 
   it('should export the Express application without starting a listener', () => {
@@ -53,8 +59,8 @@ describe('server app', () => {
     expect(response.headers['referrer-policy']).toBe('no-referrer');
   });
 
-  it('main starts mongo, wires websocket server, and listens on configured port', async () => {
-    mockConnectToMongo.mockResolvedValue(undefined);
+  it('main initializes the store, wires websocket server, and listens on configured port', async () => {
+    mockInitializeStore.mockResolvedValue(undefined);
     mockStartChannelSocketServer.mockImplementation(() => undefined);
     const logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
 
@@ -68,7 +74,7 @@ describe('server app', () => {
 
     await main();
 
-    expect(mockConnectToMongo).toHaveBeenCalledTimes(1);
+    expect(mockInitializeStore).toHaveBeenCalledTimes(1);
     expect(createServerSpy).toHaveBeenCalledWith(expect.any(Function));
     expect(createServerSpy.mock.calls[0][0]).toBe(app);
     expect(mockStartChannelSocketServer).toHaveBeenCalledWith(fakeServer);
@@ -76,15 +82,15 @@ describe('server app', () => {
     expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('Display Networks listening on port'));
   });
 
-  it('main logs errors when mongo connection fails', async () => {
-    const error = new Error('mongo failed');
-    mockConnectToMongo.mockRejectedValue(error);
+  it('main logs errors when store initialization fails', async () => {
+    const error = new Error('store failed');
+    mockInitializeStore.mockRejectedValue(error);
     const createServerSpy = jest.spyOn(http, 'createServer');
     const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
 
     await main();
 
-    expect(mockConnectToMongo).toHaveBeenCalledTimes(1);
+    expect(mockInitializeStore).toHaveBeenCalledTimes(1);
     expect(createServerSpy).not.toHaveBeenCalled();
     expect(mockStartChannelSocketServer).not.toHaveBeenCalled();
     expect(errorSpy).toHaveBeenCalledWith(error);

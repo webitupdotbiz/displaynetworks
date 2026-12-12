@@ -50,6 +50,17 @@ describe('TagsComponent', () => {
     expect(component.tagsSet).toBe('');
   });
 
+  it('ignores empty tag input', () => {
+    component.tagsSet = '';
+    component.onTagsSetKeydown();
+    expect(component.tags).toEqual([]);
+  });
+
+  it('does not fail when the tag input is not present', () => {
+    component.tagsSetRefElement = undefined;
+    expect(() => component.tagsSetFocus()).not.toThrow();
+  });
+
   it('should ignore duplicate tags and clear the input', () => {
     component.tags = ['existing'];
     component.lookup = { existing: true } as any;

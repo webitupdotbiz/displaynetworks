@@ -13,14 +13,14 @@ export function tokenGetter(): string | null {
   return localStorage.getItem('token');
 }
 
-function getDocumentFactory(): unknown {
-  if (typeof document !== 'undefined' && document) {
-    if (!document.querySelector('base')) {
-      const baseEl = document.createElement('base');
+function getDocumentFactory(doc: Document | null = typeof document !== 'undefined' ? document : null): unknown {
+  if (doc) {
+    if (!doc.querySelector('base')) {
+      const baseEl = doc.createElement('base');
       baseEl.href = '/';
-      document.head?.appendChild(baseEl);
+      doc.head?.appendChild(baseEl);
     }
-    return document;
+    return doc;
   }
   return {
     querySelector: (selector: string) => {

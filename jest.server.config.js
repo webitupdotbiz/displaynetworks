@@ -17,7 +17,8 @@ export default {
     '^(\\.{1,2}/.*)\\.js$': '$1',
   },
   moduleFileExtensions: ['ts', 'tsx', 'js', 'json'],
-  collectCoverageFrom: ['server/**/*.ts', '!server/**/*.spec.ts', '!server/**/*.d.ts'],
+  collectCoverageFrom: ['server/**/*.ts', '!server/**/*.spec.ts', '!server/**/*.d.ts', '!server/test-support.ts'],
   coverageDirectory: 'coverage/server',
+  coverageThreshold: { global: { statements: 80, branches: 80, functions: 80, lines: 80 } },
   setupFiles: ['<rootDir>/server/test-setup.ts'],
 };

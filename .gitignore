@@ -1,5 +1,6 @@
 /dist
 /tmp
+/data
 /out-tsc
 
 # dependencies

@@ -1,4 +1,4 @@
-import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { ComponentFixture, TestBed, fakeAsync, tick } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { NO_ERRORS_SCHEMA } from '@angular/core';
 
@@ -50,4 +50,11 @@ describe('ToastComponent', () => {
     }
   });
 
+  it('clears the message after its timeout', fakeAsync(() => {
+    component.setMessage('Saved', 'success', 100);
+    tick(99);
+    expect(component.message.body).toBe('Saved');
+    tick(1);
+    expect(component.message).toEqual({ body: '', type: '' });
+  }));
 });

@@ -65,7 +65,7 @@ describe('RuleEngine', () => {
   });
 
   it('respects start and end date boundaries', () => {
-    const rule = makeRule({ startDate: new Date('2024-01-01T00:00:00.000Z'), endDate: new Date('2024-01-02T00:00:00.000Z') });
+    const rule = makeRule({ startDate: '2024-01-01T00:00:00.000Z', endDate: '2024-01-02T00:00:00.000Z' });
 
     expect(RuleEngine.findFirstMatch(baseChannel, [rule], new Date('2024-01-01T12:00:00.000Z'))).toBe(rule);
     expect(RuleEngine.findFirstMatch(baseChannel, [rule], new Date('2024-01-03T12:00:00.000Z'))).toBeNull();
