@@ -1,8 +1,10 @@
 import { jest } from '@jest/globals';
-import { mkdtemp, readFile, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import bcrypt from 'bcryptjs';
+import { open } from 'lowdb';
+import type { Database } from './store.js';
 
 describe('lowdb store', () => {
   let directory: string;
@@ -32,6 +34,7 @@ describe('lowdb store', () => {
     process.umask(saved.umask);
     await rm(file, { force: true });
     await rm(join(directory, 'database.json'), { force: true });
+    await rm(join(directory, 'replay.jsonl'), { force: true });
     await rmdir(directory);
   });
 
@@ -131,6 +134,112 @@ describe('lowdb store', () => {
     expect(snapshot[0].tags).toHaveLength(10);
     snapshot[0].tags.length = 0;
     expect(store.readStore(db => db.users[0].tags)).toHaveLength(10);
-    expect(await readFile(file, 'utf8')).toContain('"path":"/users"');
+    expect(await readFile(file, 'utf8')).toContain('"path":"/users/0/tags/');
+  });
+
+  it('writes record-level patches and replays insertions, edits and deletions', async () => {
+    process.env.LOWDB_PATH = file;
+    process.env.APP_ADMIN_LOGIN_EMAIL = 'admin@example.com';
+    process.env.APP_ADMIN_LOGIN_PASSWORD = 'password';
+    await store.initializeStore();
+    await store.writeStore(db => {
+      const template = db.users[0];
+      for (let i = 0; i < 25; i++) {
+        db.users.push({ ...template, _id: `user-${i}`, email: `user-${i}@example.com`, notes: 'x'.repeat(2000) });
+      }
+    });
+
+    const beforeEdit = (await readFile(file, 'utf8')).length;
+    const old = await store.writeStore(db => {
+      const previous = db.users[11];
+      db.users[11] = { ...previous, notes: 'edited' };
+      return previous;
+    });
+    expect(old.notes).toHaveLength(2000);
+    old.tags.push('local');
+    expect(store.readStore(db => db.users[11].tags)).toEqual([]);
+    const afterEdit = await readFile(file, 'utf8');
+    const edit = afterEdit.slice(beforeEdit);
+    expect(Buffer.byteLength(edit)).toBeLessThan(4000);
+    expect(JSON.parse(edit)).toEqual([
+      expect.objectContaining({ op: 'replace', path: '/users/11', value: expect.objectContaining({ notes: 'edited' }) })
+    ]);
+
+    await store.writeStore(db => { db.users.splice(5, 1); });
+    const replayFile = join(directory, 'replay.jsonl');
+    await copyFile(file, replayFile);
+    const reopened = open<Database>(replayFile, { users: [], channels: [], rules: [] });
+    try {
+      expect(JSON.parse(JSON.stringify(reopened.data))).toEqual(store.readStore(db => db));
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('rolls back invalid writes without appending and allows later writes', async () => {
+    process.env.LOWDB_PATH = file;
+    process.env.APP_ADMIN_LOGIN_EMAIL = 'admin@example.com';
+    process.env.APP_ADMIN_LOGIN_PASSWORD = 'password';
+    await store.initializeStore();
+    const before = await readFile(file, 'utf8');
+    await expect(store.writeStore(db => {
+      db.users[0].notes = 'changed';
+      Reflect.set(db.users[0], 'email', 42);
+    })).rejects.toThrow('Invalid lowdb database structure');
+    expect(await readFile(file, 'utf8')).toBe(before);
+    expect(store.readStore(db => db.users[0])).toMatchObject({ email: 'admin@example.com', notes: '' });
+    await expect(store.writeStore(async db => {
+      db.users[0].notes = 'not saved';
+    })).rejects.toThrow('Store write callback must be synchronous');
+    await expect(store.writeStore(db => {
+      db.users[0].notes = 'not saved';
+      return Symbol('invalid');
+    })).rejects.toThrow('Store write result must be JSON-serializable');
+    expect(await readFile(file, 'utf8')).toBe(before);
+    await store.writeStore(db => { db.users[0].notes = 'saved'; });
+    expect(store.readStore(db => db.users[0].notes)).toBe('saved');
+  });
+
+  it('supports controller updates using the real lowdb draft', async () => {
+    process.env.LOWDB_PATH = file;
+    process.env.APP_ADMIN_LOGIN_EMAIL = 'admin@example.com';
+    process.env.APP_ADMIN_LOGIN_PASSWORD = 'password';
+    await jest.isolateModulesAsync(async () => {
+      store = await import('./store.js');
+      const { request, response } = await import('./test-support.js');
+      const { default: ChannelCtrl } = await import('./controllers/channel.js');
+      const { default: RuleCtrl } = await import('./controllers/rule.js');
+      const { default: UserCtrl } = await import('./controllers/user.js');
+      await store.initializeStore();
+      const admin = { id: store.readStore(db => db.users[0]._id), role: 'admin' };
+      const channels = new ChannelCtrl();
+      const rules = new RuleCtrl();
+      const users = new UserCtrl();
+
+      const createdChannel = response();
+      await channels.insert(request({}, { name: 'screen', displayName: 'Screen', value: 'original' }, admin), createdChannel);
+      expect(createdChannel.status).toHaveBeenCalledWith(201);
+      const channelId = store.readStore(db => db.channels[0]._id);
+      const changedChannel = response();
+      await channels.update(request({ id: channelId }, { name: 'new-screen' }, admin), changedChannel);
+      expect(changedChannel.status).toHaveBeenCalledWith(200);
+      expect(store.readStore(db => db.channels[0].name)).toBe('new-screen');
+
+      const createdRule = response();
+      await rules.insert(request({ id: admin.id }, {
+        owner: admin.id, name: 'Rule', overrideUrl: 'https://example.com/first'
+      }, admin), createdRule);
+      expect(createdRule.status).toHaveBeenCalledWith(201);
+      const ruleId = store.readStore(db => db.rules[0]._id);
+      const changedRule = response();
+      await rules.update(request({ id: admin.id, ruleId }, { overrideUrl: 'https://example.com/next' }, admin), changedRule);
+      expect(changedRule.status).toHaveBeenCalledWith(200);
+      expect(store.readStore(db => db.rules[0].overrideUrl)).toBe('https://example.com/next');
+
+      const changedUser = response();
+      await users.update(request({ id: admin.id }, { notes: 'updated' }, admin), changedUser);
+      expect(changedUser.status).toHaveBeenCalledWith(200);
+      expect(store.readStore(db => db.users[0].notes)).toBe('updated');
+    });
   });
 });
