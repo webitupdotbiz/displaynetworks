@@ -501,8 +501,7 @@ export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
 [ -s "$NVM_DIR/bash_completion" ] && . "$NVM_DIR/bash_completion"
 
-LATEST_ZIP_URL=$(curl -s https://api.github.com/repos/webitupdotbiz/displaynetworks/releases/latest | grep "browser_download_url.*displaynetworks.zip" | cut -d '"' -f 4)
-
+LATEST_ZIP_URL=https://github.com/webitupdotbiz/displaynetworks/releases/download/v2.0.0/displaynetworks.zip
 wget -O app.zip "$LATEST_ZIP_URL"
 unzip -o app.zip
 rm -f app.zip
