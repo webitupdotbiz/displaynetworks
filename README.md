@@ -54,7 +54,13 @@ This project uses:
 ### Prerequisites
 
 Ensure you have the following installed locally:
-* [Node.js](https://nodejs.org) (use the version in `.nvmrc`)
+* [nvm](https://github.com/nvm-sh/nvm) (Node Version Manager) to install and
+  switch Node.js versions. After cloning, run this from the project root to
+  install and use the version in `.nvmrc`:
+  ```bash
+  nvm install
+  nvm use
+  ```
 * [Angular CLI](https://cli.angular.io):
   ```bash
   npm i -g @angular/cli
