@@ -30,6 +30,17 @@ cleanup() {
 
 trap 'cleanup ${LINENO:-0} "$BASH_COMMAND"' EXIT
 
+check_apt_update() {
+  if DEBIAN_FRONTEND=noninteractive apt-get update -qq; then
+    return 0
+  fi
+
+  # Clear stale lists and cached archives only if the first update fails
+  rm -rf /var/lib/apt/lists/*
+  apt-get clean
+  DEBIAN_FRONTEND=noninteractive apt-get -qq update >/dev/null 2>&1
+}
+
 # Resilient wrapper for apt package installation to handle CDN/network drops
 apt_install() {
     local retries=3
@@ -42,9 +53,7 @@ apt_install() {
             echo "Error: apt-get install failed after $retries attempts for packages: $*" >&2
             return 1
         fi
-        echo "Warning: apt-get install failed. Retrying in $delay seconds ($count/$retries)..." >&2
         sleep "$delay"
-        DEBIAN_FRONTEND=noninteractive apt-get update -y || true
     done
 }
 
@@ -81,7 +90,6 @@ fi
 
 RECOVER=false
 RESTORE=false
-TARGET_CLEANUP_DIR=""
 
 while [[ "$#" -gt 0 ]]; do
     case $1 in
@@ -114,53 +122,87 @@ if [[ -f "$APP_DIR/.env-prod" ]]; then
 fi
 
 check_domain_ip() {
-    local domain=$1
+    local domain=${1:-}
     if [[ -z "$domain" ]]; then
         echo "Error: Domain cannot be empty for IP verification." >&2
-        exit 1
+        return 1
     fi
 
-    local server_ip
-    server_ip=$(curl -s --max-time 5 https://api.ipify.org || curl -s --max-time 5 https://icanhazip.com || curl -s --max-time 5 https://ifconfig.me)
+    # Collect server public IPs (IPv4 and IPv6)
+    local server_ips=""
+    local v4 v6
+    v4=$(curl -4 -s --max-time 5 https://api.ipify.org || curl -4 -s --max-time 5 https://ifconfig.me || true)
+    v6=$(curl -6 -s --max-time 5 https://api64.ipify.org || true)
+    server_ips=$(printf '%s\n%s\n' "$v4" "$v6" | awk 'NF' | sort -u)
 
-    if [[ -z "$server_ip" ]]; then
+    if [[ -z "$server_ips" ]]; then
         echo "Error: Could not determine server public IP. Ensure the server has internet access." >&2
-        exit 1
+        return 1
     fi
 
-    # Query Cloudflare DNS-over-HTTPS directly bypassing /etc/hosts without requiring dig or nslookup
-    local domain_ip=""
+    # Query Cloudflare DNS-over-HTTPS for A and AAAA records (bypasses /etc/hosts)
+    local resolved_ips=""
     if command -v python3 &>/dev/null; then
-        domain_ip=$(python3 -c "
-import urllib.request, json
-req = urllib.request.Request('https://cloudflare-dns.com/dns-query?name=$domain&type=A', headers={'Accept': 'application/dns-json'})
-try:
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        data = json.loads(resp.read().decode())
-        answers = [a['data'] for a in data.get('Answer', []) if a.get('type') == 1]
-        if answers:
-            print(answers[0])
-except Exception:
-    pass
-" 2>/dev/null)
+        resolved_ips=$(python3 - "$domain" <<'PY'
+import json
+import sys
+import urllib.parse
+import urllib.request
+
+domain = sys.argv[1]
+found = []
+for qtype in ("A", "AAAA"):
+    url = f"https://cloudflare-dns.com/dns-query?name={urllib.parse.quote(domain)}&type={qtype}"
+    req = urllib.request.Request(url, headers={"Accept": "application/dns-json"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            for ans in data.get("Answer", []):
+                if ans.get("type") in (1, 28) and ans.get("data"):
+                    found.append(ans["data"].strip())
+    except Exception:
+        pass
+
+for ip in sorted(set(found)):
+    print(ip)
+PY
+)
+    elif command -v curl &>/dev/null; then
+        resolved_ips=$(
+            {
+                curl -s --max-time 5 -H "Accept: application/dns-json" \
+                    "https://cloudflare-dns.com/dns-query?name=${domain}&type=A"
+                curl -s --max-time 5 -H "Accept: application/dns-json" \
+                    "https://cloudflare-dns.com/dns-query?name=${domain}&type=AAAA"
+            } | grep -oE '"data":"[^"]+"' | cut -d'"' -f4 | sort -u
+        )
     fi
 
-    # Fallback using raw curl if python3 is unavailable
-    if [[ -z "$domain_ip" ]] && command -v curl &>/dev/null; then
-        domain_ip=$(curl -s --max-time 5 -H "Accept: application/dns-json" "https://cloudflare-dns.com/dns-query?name=${domain}&type=A" | grep -oE '"data":"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | cut -d'"' -f4 | head -n1)
+    if [[ -z "$resolved_ips" ]]; then
+        echo "Error: Domain '$domain' does not resolve to any A or AAAA record. Let's Encrypt HTTP-01 validation will fail." >&2
+        return 1
     fi
 
-    if [[ -z "$domain_ip" ]]; then
-        echo "Error: Domain '$domain' does not resolve to any public IP address. Check your DNS settings." >&2
-        exit 1
-    fi
+    # Pass if any resolved A/AAAA record matches any detected server public IP
+    local matched=false
+    local rip sip
+    while IFS= read -r rip; do
+        while IFS= read -r sip; do
+            if [[ "$rip" == "$sip" ]]; then
+                matched=true
+                break 2
+            fi
+        done <<< "$server_ips"
+    done <<< "$resolved_ips"
 
-    if [[ "$domain_ip" != "$server_ip" ]]; then
-        echo "Error: Domain '$domain' resolves externally to $domain_ip, but this server's public IP is $server_ip." >&2
-        echo "Update your DNS A record to point directly to this server before running the installation." >&2
-        exit 1
+    if [[ "$matched" != true ]]; then
+        echo "Error: Domain '$domain' resolves to [$(printf '%s ' $resolved_ips | sed 's/ $//')], which does not match this server's public IP(s) [$(printf '%s ' $server_ips | sed 's/ $//')]." >&2
+        echo "Update your DNS A/AAAA record (or wait for propagation) before running Let's Encrypt." >&2
+        return 1
     fi
 }
+
+check_apt_update
 
 if [ "$RECOVER" = true ]; then
     ask_var "BACKUP_TYPE" "rclone type" "ftp"
@@ -168,7 +210,6 @@ if [ "$RECOVER" = true ]; then
     ask_var "BACKUP_USER" "Backup User" ""
     ask_var "BACKUP_PASSWORD" "Backup Password" ""
 
-    apt-get update -y
     apt_install gnupg curl zip unzip rclone python3
 
     TARGET_CLEANUP_DIR=$(mktemp -d)
@@ -287,7 +328,6 @@ check_domain_ip "$DOMAIN"
 
 show_progress
 mkdir -p "$APP_DIR"
-apt-get update -y
 
 show_progress
 apt_install gnupg curl python3 zip unzip wget rclone
@@ -501,7 +541,7 @@ export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
 [ -s "$NVM_DIR/bash_completion" ] && . "$NVM_DIR/bash_completion"
 
-LATEST_ZIP_URL=https://github.com/webitupdotbiz/displaynetworks/releases/download/v2.0.0/displaynetworks.zip
+LATEST_ZIP_URL=https://github.com/webitupdotbiz/displaynetworks/releases/download/v2.0.1/displaynetworks.zip
 wget -O app.zip "$LATEST_ZIP_URL"
 unzip -o app.zip
 rm -f app.zip
