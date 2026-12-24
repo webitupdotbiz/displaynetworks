@@ -35,6 +35,16 @@ describe('NavLinksComponent', () => {
     expect(component).toBeTruthy();
   });
 
+  it('shows all four management links for an admin', () => {
+    Object.assign(component.auth, { loggedIn: true, isAdmin: true, isGroupAdmin: false, currentUser: { email: 'admin@example.com' } });
+    fixture.changeDetectorRef.markForCheck();
+    fixture.detectChanges();
+    const links = Array.from(fixture.nativeElement.querySelectorAll('a')) as HTMLAnchorElement[];
+    expect(links.map(link => link.textContent?.trim())).toEqual(expect.arrayContaining(['Channels', 'Rules', 'Users', 'Group Admins']));
+    expect(links.find(link => link.textContent?.trim() === 'Users')?.getAttribute('href')).toBe('/_users');
+    expect(links.find(link => link.textContent?.trim() === 'Group Admins')?.getAttribute('href')).toBe('/_admin');
+  });
+
   it('should return Dark Mode when the current theme is light', () => {
     themeService.currentTheme = 'light';
 

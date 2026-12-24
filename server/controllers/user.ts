@@ -52,6 +52,19 @@ function isUserJwtPayload(decoded: unknown): decoded is UserJwtPayload {
 }
 
 export default class UserCtrl {
+  private isManager(req: Request): boolean {
+    return !!req.user?.id && (req.user.role === 'admin' || req.user.role === 'groupadmin');
+  }
+
+  private canManage(req: Request, user: Pick<IUser, 'role'>): boolean {
+    return this.isManager(req) &&
+      (user.role === req.user?.id || (req.user?.role === 'admin' && user.role === 'groupadmin'));
+  }
+
+  private managedUser(req: Request, id: string): IUser | undefined {
+    return readStore(db => db.users.find(user => user._id === id && this.canManage(req, user)));
+  }
+
   private updateUser = async (id: string, patch: Partial<IUser>): Promise<IUser | null> =>
     writeStore(db => {
       const index = db.users.findIndex(user => user._id === id);
@@ -67,6 +80,8 @@ export default class UserCtrl {
     });
 
   update = async (req: Request, res: Response): Promise<Response> => {
+    if (!this.isManager(req)) return res.status(403).json({ error: 'Forbidden' });
+    if (!this.managedUser(req, req.params.id)) return res.status(404).json({ error: 'User not found' });
     try {
       const body = requireBodyObject(req.body);
       validateOptionalString(body, 'email');
@@ -83,13 +98,21 @@ export default class UserCtrl {
   };
 
   getAll = async (req: Request, res: Response): Promise<Response> => {
+    if (!this.isManager(req)) return res.status(403).json({ error: 'Forbidden' });
     try {
       res.header('Cache-Control', 'private, no-cache, no-store, must-revalidate');
       res.header('Expires', '-1');
       res.header('Pragma', 'no-cache');
       const result: { count?: number; users?: PublicUser[] } = {};
       const searchRegex = createSearchRegex(req.query.term);
-      const role = req?.user?.role === 'admin' ? 'groupadmin' : req?.user?.id;
+      const scope = req.query.scope;
+      if (scope !== undefined && scope !== 'members' && scope !== 'admins') {
+        return res.status(400).json({ error: 'Invalid user scope' });
+      }
+      if (scope === 'admins' && req.user?.role !== 'admin') {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+      const role = req.user?.role === 'admin' && scope !== 'members' ? 'groupadmin' : req.user?.id;
       const matches = readStore(db => db.users.filter(user =>
         user.role === role && (!searchRegex || searchRegex.test(user.search))));
       result.count = matches.length;
@@ -237,14 +260,14 @@ refresh = async (req: Request, res: Response): Promise<Response> => {
       const body = requireBodyObject(req.body);
       const recipientId = typeof body.userId === 'string' ? body.userId : '';
       const origin = typeof body.origin === 'string' ? body.origin : '';
-      const senderRole = typeof req.user?.role === 'string' ? req.user.role : '';
+      if (!this.isManager(req)) return res.status(403).json({ error: 'Forbidden' });
 
       if (!recipientId) {
         return res.status(400).json({ error: 'Missing recipient userId' });
       }
       if (origin) validateOrigin(origin);
 
-      const recipient = readStore(db => db.users.find(candidate => candidate._id === recipientId));
+      const recipient = this.managedUser(req, recipientId);
       if (!recipient) {
         return res.status(404).json({ error: 'Recipient user not found' });
       }
@@ -265,7 +288,7 @@ refresh = async (req: Request, res: Response): Promise<Response> => {
           active: false,
         });
 
-      this.sendInviteEmail(senderRole === 'admin', origin, recipient.email, token);
+      this.sendInviteEmail(recipient.role === 'groupadmin', origin, recipient.email, token);
       return res.status(200).json({ success: true, email: recipient.email });
     } catch {
       return res.status(500).json({ error: 'Failed to resend invite' });
@@ -387,7 +410,13 @@ private sanitizeInsert = (req: Request, hashpass: string, token: string) => {
       throw new Error('Invalid Notes parameter');
     }
     const normalizedTags = Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === 'string') : [];
-    const role = roledata === 'admin' ? 'groupadmin' : userId;
+    if (body.scope !== undefined && body.scope !== 'members' && body.scope !== 'admins') {
+      throw new Error('Invalid user scope');
+    }
+    if (body.scope === 'admins' && roledata !== 'admin') {
+      throw new Error('Forbidden user scope');
+    }
+    const role = roledata === 'admin' && body.scope !== 'members' ? 'groupadmin' : userId;
     const resetPasswordExpires = Date.now() + 365 * 24 * 60 * 60 * 1000;
 
     return {
@@ -404,6 +433,10 @@ private sanitizeInsert = (req: Request, hashpass: string, token: string) => {
   };
 
   insert = async (req: Request, res: Response): Promise<Response> => {
+    if (!this.isManager(req)) return res.status(403).json({ error: 'Forbidden' });
+    if (req.user?.role !== 'admin' && req.body?.scope === 'admins') {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
     try {
       const token = await new Promise<string>((resolve, reject) => {
         randomBytes(20, (err, buf) => {
@@ -432,7 +465,7 @@ private sanitizeInsert = (req: Request, hashpass: string, token: string) => {
         if (db.users.some(user => user.email === obj.email)) throw new Error('Email already exists');
         db.users.push(obj);
       });
-      this.sendInviteEmail(req.user?.role === 'admin', typeof origin === 'string' ? origin : '', sanitizedData.email, token);
+      this.sendInviteEmail(obj.role === 'groupadmin', typeof origin === 'string' ? origin : '', sanitizedData.email, token);
 
       return res.status(201).json(publicUser(obj));
     } catch (err) {
@@ -442,14 +475,21 @@ private sanitizeInsert = (req: Request, hashpass: string, token: string) => {
   };
 
   get = async (req: Request, res: Response): Promise<Response> => {
-    const user = readStore(db => db.users.find(candidate => candidate._id === req.params.id));
+    if (!this.isManager(req)) return res.status(403).json({ error: 'Forbidden' });
+    const user = this.managedUser(req, req.params.id);
     return user ? res.status(200).json(publicUser(user)) : res.status(404).json({ error: 'User not found' });
   };
 
-  count = async (_req: Request, res: Response): Promise<Response> =>
-    res.status(200).json(readStore(db => db.users.length));
+  count = async (req: Request, res: Response): Promise<Response> => {
+    if (!this.isManager(req)) return res.status(403).json({ error: 'Forbidden' });
+    return res.status(200).json(readStore(db => req.user?.role === 'admin'
+      ? db.users.length
+      : db.users.filter(user => user.role === req.user?.id).length));
+  };
 
   delete = async (req: Request, res: Response): Promise<Response> => {
+    if (!this.isManager(req)) return res.status(403).json({ error: 'Forbidden' });
+    if (!this.managedUser(req, req.params.id)) return res.status(404).json({ error: 'User not found' });
     try {
       await writeStore(db => {
         const index = db.users.findIndex(user => user._id === req.params.id);

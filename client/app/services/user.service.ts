@@ -42,7 +42,7 @@ export class UserService {
     return this.http.post<AuthTokens>('/_api/refresh', JSON.stringify({ refreshToken }), this.options);
   }
 
-  getUsers(lastId: string | undefined, params?: { term: string }): Observable<UserData> {
+  getUsers(lastId: string | undefined, params?: { term?: string; scope?: 'members' }): Observable<UserData> {
     const options = this.getAuthOptions();
     const paramsObj = { headers: options.headers, params };
     if (lastId) return this.http.get<UserData>('/_api/users/' + lastId, paramsObj);
@@ -53,8 +53,8 @@ export class UserService {
     return this.http.get<number>('/_api/users/count', this.getAuthOptions());
   }
 
-  addUser(user: UserPayloadType): Observable<UserType> {
-    const params = { data: user, origin: window.location.origin };
+  addUser(user: UserPayloadType, scope?: 'members'): Observable<UserType> {
+    const params = { data: user, origin: window.location.origin, ...(scope ? { scope } : {}) };
     return this.http.post<UserType>('/_api/user', params, this.getAuthOptions());
   }
 

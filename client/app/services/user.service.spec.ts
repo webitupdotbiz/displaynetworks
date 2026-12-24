@@ -105,6 +105,18 @@ describe('UserService', () => {
     req.flush({});
   });
 
+  it('requests and creates admin-owned members with an explicit scope', () => {
+    service.getUsers(undefined, { scope: 'members', term: 'a' }).subscribe();
+    const list = httpMock.expectOne(request => request.url === '/_api/users/' && request.params.get('scope') === 'members');
+    expect(list.request.params.get('term')).toBe('a');
+    list.flush({ count: 0, users: [] });
+
+    service.addUser({ email: 'member@example.com' } as UserPayloadType, 'members').subscribe();
+    const create = httpMock.expectOne('/_api/user');
+    expect(create.request.body.scope).toBe('members');
+    create.flush({});
+  });
+
   it('should issue registration invites across network endpoints', () => {
     service.resendInvite(mockUser).subscribe();
 

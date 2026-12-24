@@ -3,7 +3,7 @@ import http from 'http';
 import express from 'express';
 import helmet from 'helmet';
 import morgan from 'morgan';
-import { join as pathJoin } from 'path';
+import { join as pathJoin, resolve as pathResolve } from 'path';
 
 import { initializeStore } from './store.js';
 import setRoutes from './routes.js';
@@ -17,8 +17,13 @@ dotenv.config({
 });
 
 const app = express();
-const publicDir = pathJoin(process.cwd(), 'public');
+const publicDir = process.env.PUBLIC_DIR ? pathResolve(process.env.PUBLIC_DIR) : pathJoin(process.cwd(), 'public');
+const viewDir = pathJoin(publicDir, '_view');
+const noStore = 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0';
 app.set('port', (process.env.PORT || 3000));
+app.use('/_view', express.static(viewDir, {
+  setHeaders: (res) => { res.setHeader('Cache-Control', noStore); }
+}));
 app.use('/', express.static(publicDir));
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '100kb' }));
@@ -34,6 +39,10 @@ export const main = async (): Promise<void> => {
     getJwtSecret('TOKEN_SECRET');
     getJwtSecret('REFRESH_TOKEN_SECRET');
     await initializeStore();
+    app.get(/^\/[a-zA-Z0-9-]+$/, (req, res) => {
+      res.setHeader('Cache-Control', noStore);
+      res.sendFile(pathJoin(viewDir, 'index.html'));
+    });
     app.get('/*', (req, res) => {
       res.sendFile(pathJoin(publicDir, 'index.html'));
     });

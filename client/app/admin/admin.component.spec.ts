@@ -1,6 +1,6 @@
 import { ComponentFixture, TestBed, fakeAsync, tick } from '@angular/core/testing';
 import { NO_ERRORS_SCHEMA } from '@angular/core';
-import { provideHttpClient } from '@angular/common/http';
+import { HttpErrorResponse, provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { ReactiveFormsModule } from '@angular/forms';
 import { RouterTestingModule } from '@angular/router/testing';
@@ -151,6 +151,24 @@ describe('AdminComponent', () => {
     expect(component.getSearchPlaceholder()).toBe('Users');
   });
 
+  it('uses the members view for admin listing, creation and navigation', async () => {
+    (component as any).route = {
+      snapshot: { routeConfig: {}, data: { scope: 'members' }, paramMap: convertToParamMap({}) }
+    };
+    const navigate = jest.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    component.ngOnInit();
+    expect(component.addButtonTitle).toBe('Add User');
+    expect(component.getSearchPlaceholder()).toBe('Users');
+    expect(mockUserService.getUsers).toHaveBeenLastCalledWith(undefined, { scope: 'members' });
+    component.enableAdding();
+    expect(navigate).toHaveBeenLastCalledWith(['/_users/new'], { state: { returnToList: true } });
+    component.addUserForm.patchValue({ addEmail: 'member@example.com' });
+    mockUserService.addUser.mockReturnValue(of({ _id: 'member', email: 'member@example.com', tags: [] }));
+    await component.addUser();
+    expect(mockUserService.addUser).toHaveBeenLastCalledWith(expect.objectContaining({ email: 'member@example.com' }), 'members');
+    expect(navigate).toHaveBeenLastCalledWith(['/_users']);
+  });
+
   it('should clear the search box only when term is non-empty', () => {
     component.term = '';
     component.items = [{ _id: '1', tags: [], email: 'a@x.com' } as any];
@@ -281,7 +299,7 @@ describe('AdminComponent', () => {
 
   it('should set showError when add user fails', async () => {
     component.addUserForm.patchValue({ addEmail: 'already@x.com' });
-    (mockUserService.addUser as jest.Mock).mockReturnValue(throwError(() => ({ error: { error: 'Email already exists' } })));
+    (mockUserService.addUser as jest.Mock).mockReturnValue(throwError(() => new HttpErrorResponse({ error: { error: 'Email already exists' } })));
 
     await component.addUser();
 

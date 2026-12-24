@@ -64,6 +64,12 @@ describe('ChannelCtrl with lowdb data', () => {
     const count = store.response();
     await ctrl.count(store.request({ id: 'owner-1' }), count);
     expect(count.json).toHaveBeenCalledWith(1);
+    const foreignCount = store.response();
+    await ctrl.count(store.request({ id: 'owner-1' }, {}, { id: 'member', role: 'owner-2' }), foreignCount);
+    expect(foreignCount.status).toHaveBeenCalledWith(403);
+    const scopedCount = store.response();
+    await ctrl.count(store.request({}, {}, { id: 'member', role: 'owner-2' }), scopedCount);
+    expect(scopedCount.json).toHaveBeenCalledWith(0);
     const available = store.response();
     await ctrl.checkNameAvailable(store.request({ name: 'NEWS' }), available);
     expect(available.json).toHaveBeenCalledWith({ exists: true });

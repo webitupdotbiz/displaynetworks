@@ -51,6 +51,89 @@ describe('UserCtrl with lowdb data', () => {
     }
   });
 
+  it('creates and lists admin group members separately from group admins', async () => {
+    const admin = { id: 'admin-id', role: 'admin' };
+    const member = store.response();
+    await ctrl.insert(store.request({}, {
+      scope: 'members', data: { email: 'member@example.com', search: 'member' }
+    }, admin), member);
+    expect(member.status).toHaveBeenCalledWith(201);
+    expect(store.data.users[0]).toMatchObject({ role: 'admin-id' });
+    expect(sendEmail).toHaveBeenLastCalledWith(expect.objectContaining({ subject: 'Group Member Invitation' }));
+
+    const groupAdmin = store.response();
+    await ctrl.insert(store.request({}, { data: { email: 'group@example.com' } }, admin), groupAdmin);
+    expect(store.data.users[1]).toMatchObject({ role: 'groupadmin' });
+    expect(sendEmail).toHaveBeenLastCalledWith(expect.objectContaining({ subject: 'Group Admin Invitation' }));
+
+    const members = store.response();
+    await ctrl.getAll(store.request({}, {}, admin, { scope: 'members', term: 'member' }), members);
+    expect(members.json).toHaveBeenCalledWith({ count: 1, users: [expect.objectContaining({ email: 'member@example.com' })] });
+    const admins = store.response();
+    await ctrl.getAll(store.request({}, {}, admin), admins);
+    expect(admins.json).toHaveBeenCalledWith({ count: 1, users: [expect.objectContaining({ email: 'group@example.com' })] });
+
+    const resend = store.response();
+    await ctrl.sendInvite(store.request({}, { userId: store.data.users[0]._id }, admin), resend);
+    expect(resend.status).toHaveBeenCalledWith(200);
+    expect(sendEmail).toHaveBeenLastCalledWith(expect.objectContaining({ subject: 'Group Member Invitation' }));
+  });
+
+  it('enforces user management permissions and group boundaries', async () => {
+    const group = { id: 'group-1', role: 'groupadmin' };
+    const member = { id: 'member-1', role: 'group-1' };
+    store.data.users.push(
+      store.user({ _id: 'owned', role: 'group-1' }),
+      store.user({ _id: 'foreign', role: 'other-group', email: 'foreign@example.com' }),
+      store.user({ _id: 'admin-member', role: 'admin', email: 'admin-member@example.com' })
+    );
+    const owned = store.response();
+    await ctrl.get(store.request({ id: 'owned' }, {}, group), owned);
+    expect(owned.status).toHaveBeenCalledWith(200);
+
+    for (const action of [ctrl.get, ctrl.update, ctrl.delete]) {
+      const foreign = store.response();
+      await action(store.request({ id: 'foreign' }, {}, group), foreign);
+      expect(foreign.status).toHaveBeenCalledWith(404);
+      const forbidden = store.response();
+      await action(store.request({ id: 'owned' }, {}, member), forbidden);
+      expect(forbidden.status).toHaveBeenCalledWith(403);
+    }
+    for (const action of [ctrl.getAll, ctrl.count, ctrl.insert, ctrl.sendInvite]) {
+      const forbidden = store.response();
+      await action(store.request({}, {}, member), forbidden);
+      expect(forbidden.status).toHaveBeenCalledWith(403);
+    }
+    const foreignInvite = store.response();
+    await ctrl.sendInvite(store.request({}, { userId: 'foreign' }, group), foreignInvite);
+    expect(foreignInvite.status).toHaveBeenCalledWith(404);
+    const adminScope = store.response();
+    await ctrl.insert(store.request({}, { scope: 'admins', data: { email: 'new@example.com' } }, group), adminScope);
+    expect(adminScope.status).toHaveBeenCalledWith(403);
+    const groupCount = store.response();
+    await ctrl.count(store.request({}, {}, group), groupCount);
+    expect(groupCount.json).toHaveBeenCalledWith(1);
+    expect(store.data.users).toHaveLength(3);
+    expect(sendEmail).not.toHaveBeenCalled();
+  });
+
+  it('keeps the existing group-admin member creation and invitation behavior', async () => {
+    const group = { id: 'group-1', role: 'groupadmin' };
+    const created = store.response();
+    await ctrl.insert(store.request({}, { data: { email: 'member@example.com', search: 'member' } }, group), created);
+    expect(created.status).toHaveBeenCalledWith(201);
+    expect(store.data.users[0].role).toBe('group-1');
+    expect(sendEmail).toHaveBeenLastCalledWith(expect.objectContaining({ subject: 'Group Member Invitation' }));
+
+    const list = store.response();
+    await ctrl.getAll(store.request({}, {}, group), list);
+    expect(list.json).toHaveBeenCalledWith({ count: 1, users: [expect.objectContaining({ email: 'member@example.com' })] });
+    const resend = store.response();
+    await ctrl.sendInvite(store.request({}, { userId: store.data.users[0]._id }, group), resend);
+    expect(resend.status).toHaveBeenCalledWith(200);
+    expect(sendEmail).toHaveBeenLastCalledWith(expect.objectContaining({ subject: 'Group Member Invitation' }));
+  });
+
   it('lists, searches, paginates, gets, updates and deletes public users', async () => {
     store.data.users.push(store.user({ _id: '2' }), store.user({ _id: '1', email: 'another@example.com' }), store.user({ _id: '3', role: 'other' }));
     const list = store.response();

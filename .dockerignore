@@ -1,0 +1,14 @@
+node_modules
+dist
+coverage
+out-tsc
+.angular
+.git
+.github
+data
+e2e
+test-results
+playwright-report
+.env
+.env-*
+*.log

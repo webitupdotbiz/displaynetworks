@@ -114,7 +114,10 @@ export default class ChannelCtrl {
 
   count = async (req: Request, res: Response): Promise<Response> => {
     this.headers(res);
-    const count = readStore(db => db.channels.filter(c => !req.params.id || c.owner === req.params.id).length);
+    const scope = this.getOwnerScope(req);
+    if (scope && req.params.id && req.params.id !== scope) return res.status(403).json({ error: 'Forbidden' });
+    const owner = scope ?? req.params.id;
+    const count = readStore(db => db.channels.filter(c => !owner || c.owner === owner).length);
     return res.status(200).json(count);
   };
 

@@ -9,19 +9,24 @@
       <i class="fa fa-user xmore-space"></i> <span class="emailBox">{{auth.currentUser.email}}</span>
     </a>
     <ul class="dropdown-menu dropdown-menu-end fillspace" aria-labelledby="userDropdownButton">
-      <li>@if (auth.loggedIn && !auth.isAdmin) {
+      <li>@if (auth.loggedIn) {
         <a routerLink="/_channels" class="dropdown-item nav-item nav-link largest-text app-link taller">
           <i class="fa fa-heart-o xmore-space"></i>Channels
         </a>
       }</li>
-      <li>@if (auth.loggedIn && !auth.isAdmin) {
+      <li>@if (auth.loggedIn) {
         <a routerLink="/_rules" class="dropdown-item nav-item nav-link largest-text app-link taller">
           <i class="fa fa-star-o xmore-space"></i>Rules
         </a>
       }</li>
       <li>@if (auth.loggedIn && auth.isAdmin) {
         <a routerLink="/_admin" class="dropdown-item nav-item nav-link largest-text app-link taller">
-          <i class="fa fa-lock xmore-space"></i> Admin
+          <i class="fa fa-lock xmore-space"></i> Group Admins
+        </a>
+      }</li>
+      <li>@if (auth.loggedIn && auth.isAdmin) {
+        <a routerLink="/_users" class="dropdown-item nav-item nav-link largest-text app-link taller">
+          <i class="fa fa-lock xmore-space"></i> Users
         </a>
       }</li>
       <li>@if (auth.loggedIn && auth.isGroupAdmin) {

@@ -4,6 +4,7 @@ import { AddressInfo } from 'net';
 import { WebSocket as WsClient, RawData } from 'ws';
 import jwt from 'jsonwebtoken';
 import type { Database } from '../store.js';
+import type { IUser } from '../models/user.js';
 
 type ChannelDoc = {
   name: string;
@@ -47,12 +48,13 @@ type MockWebSocket = {
 
 const channelsByName = new Map<string, ChannelDoc>();
 const rulesByOwner = new Map<string, RuleDoc[]>();
+const users: IUser[] = [];
 const storeRead = jest.fn();
 jest.unstable_mockModule('../store.js', () => ({
   readStore: <T>(read: (data: Readonly<Database>) => T): T => {
     storeRead();
     return read({
-      users: [],
+      users,
       channels: [...channelsByName.values()].map(channel => ({
         ...channel, _id: channel.name, notes: '', createdAt: '', updatedAt: ''
       })),
@@ -163,6 +165,7 @@ describe('channel.socket service', () => {
     storeRead.mockClear();
     channelsByName.clear();
     rulesByOwner.clear();
+    users.length = 0;
     channelCache.clearAll();
     rulesCache.clearAll();
   });
@@ -284,6 +287,7 @@ describe('channel.socket service', () => {
   });
 
   it('broadcasts user status updates to users websocket subscribers', async () => {
+    users.push({ _id: 'user-42', role: 'groupadmin' } as IUser);
     const token = jwt.sign(
       { user: { id: 'admin-id', role: 'admin', email: 'admin@example.com' } },
       process.env.TOKEN_SECRET || 'test-token-secret'
@@ -307,6 +311,7 @@ describe('channel.socket service', () => {
   });
 
   it('allows groupadmin role to subscribe to users websocket', async () => {
+    users.push({ _id: 'user-99', role: 'groupadmin-id' } as IUser);
     const token = jwt.sign(
       { user: { id: 'groupadmin-id', role: 'groupadmin' } },
       process.env.TOKEN_SECRET || 'test-token-secret'
@@ -325,6 +330,40 @@ describe('channel.socket service', () => {
     ws.close();
     await waitForClose(ws);
     activeSockets.delete(ws);
+  });
+
+  it('only sends user status to the appropriate group managers', async () => {
+    users.push(
+      { _id: 'admin-member', role: 'admin-id' } as IUser,
+      { _id: 'group-member', role: 'groupadmin-id' } as IUser,
+      { _id: 'groupadmin-id', role: 'groupadmin' } as IUser
+    );
+    const secret = process.env.TOKEN_SECRET || 'test-token-secret';
+    const adminToken = jwt.sign({ user: { id: 'admin-id', role: 'admin' } }, secret);
+    const groupToken = jwt.sign({ user: { id: 'groupadmin-id', role: 'groupadmin' } }, secret);
+    const admin = new WsClient(`${baseWsUrl}/_ws/users?token=${encodeURIComponent(adminToken)}`);
+    const group = new WsClient(`${baseWsUrl}/_ws/users?token=${encodeURIComponent(groupToken)}`);
+    activeSockets.add(admin);
+    activeSockets.add(group);
+    await Promise.all([waitForOpen(admin), waitForOpen(group)]);
+
+    let received = waitForMessage(admin);
+    let excluded = expectNoMessage(group);
+    notifyUserStatusChanged('admin-member', true);
+    expect((await received).userId).toBe('admin-member');
+    await excluded;
+
+    received = waitForMessage(group);
+    excluded = expectNoMessage(admin);
+    notifyUserStatusChanged('group-member', true);
+    expect((await received).userId).toBe('group-member');
+    await excluded;
+
+    received = waitForMessage(admin);
+    excluded = expectNoMessage(group);
+    notifyUserStatusChanged('groupadmin-id', true);
+    expect((await received).userId).toBe('groupadmin-id');
+    await excluded;
   });
 
   it('rejects users websocket with invalid user role or invalid token', async () => {
