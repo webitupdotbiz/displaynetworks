@@ -1,7 +1,7 @@
 import { Component, ViewChild, ElementRef, inject, OnInit, OnDestroy } from '@angular/core';
 import { CommonModule, Location } from '@angular/common';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { UntypedFormGroup, UntypedFormControl, Validators, UntypedFormBuilder, ReactiveFormsModule, FormsModule } from '@angular/forms';
 
 import { AuthService } from '../services/auth.service';
@@ -77,7 +77,7 @@ export class AdminComponent extends BaseTableComponent<UserType> implements OnIn
   private isDestroyed = false;
 
   override ngOnInit(): void {
-    if (this.auth.currentUser.role === 'admin') {
+    if (this.managesGroupAdmins()) {
       this.addButtonTitle = 'Add Group Admin';
       this.noUsersMessage = 'There are no group admins';
       this.successAddMessage = 'Email invite successfully sent';
@@ -140,7 +140,7 @@ export class AdminComponent extends BaseTableComponent<UserType> implements OnIn
   }
 
   override getSearchPlaceholder(): string {
-    let word = this.auth.currentUser.role === 'admin' ? 'Group Admins' : 'Users';
+    let word = this.managesGroupAdmins() ? 'Group Admins' : 'Users';
     if (this.term) word = this.term;
     if (this.items.length <= 0) return word;
     return `${word} (${this.total})`;
@@ -163,7 +163,9 @@ export class AdminComponent extends BaseTableComponent<UserType> implements OnIn
   }
 
   protected override fetchAll(): void {
-    const params = this.term ? { term: this.term } : undefined;
+    const params = this.isMembersView()
+      ? { ...(this.term ? { term: this.term } : {}), scope: 'members' as const }
+      : this.term ? { term: this.term } : undefined;
     this.userService.getUsers(this.listlastDate, params).subscribe(
       {
         next: (data) => this.handleResponseData(data),
@@ -218,7 +220,7 @@ export class AdminComponent extends BaseTableComponent<UserType> implements OnIn
     this.setSearchField(user);
 
     try {
-      const newUser = await firstValueFrom(this.userService.addUser(user));
+      const newUser = await firstValueFrom(this.userService.addUser(user, this.isMembersView() ? 'members' : undefined));
       this.items.unshift(newUser);
       this.total += 1;
       this.addUserForm.reset();
@@ -226,8 +228,9 @@ export class AdminComponent extends BaseTableComponent<UserType> implements OnIn
       this.vscrollTrack = true;
       this.toast.setMessage(this.successAddMessage, 'success');
       this.navigateToListAfterMutation();
-    } catch (error) {
-      this.showError = 'Email already exists';
+    } catch (error: unknown) {
+      this.showError = error instanceof HttpErrorResponse && typeof error.error?.error === 'string'
+        ? error.error.error : 'Unable to add user';
     } finally {
       this.working = false;
     }
@@ -235,7 +238,7 @@ export class AdminComponent extends BaseTableComponent<UserType> implements OnIn
 
   enableAdding(): void {
     if (this.usesRouterNavigation()) {
-      this.router.navigate(['/_admin/new'], { state: { returnToList: true } });
+      this.router.navigate([`${this.listPath()}/new`], { state: { returnToList: true } });
       return;
     }
     this.openAddForm();
@@ -268,7 +271,7 @@ export class AdminComponent extends BaseTableComponent<UserType> implements OnIn
 
   enableEditing(user: UserType): void {
     if (this.usesRouterNavigation() && user._id) {
-      this.router.navigate(['/_admin', user._id.toString(), 'edit'], { state: { returnToList: true } });
+      this.router.navigate([this.listPath(), user._id.toString(), 'edit'], { state: { returnToList: true } });
       return;
     }
     this.openEditForm(user);
@@ -315,16 +318,28 @@ export class AdminComponent extends BaseTableComponent<UserType> implements OnIn
       this.location.back();
       return;
     }
-    this.router.navigate(['/_admin']);
+    this.router.navigate([this.listPath()]);
   }
 
   private usesRouterNavigation(): boolean {
     return !!this.route?.snapshot?.routeConfig;
   }
 
+  private isMembersView(): boolean {
+    return this.route?.snapshot?.data?.['scope'] === 'members';
+  }
+
+  private managesGroupAdmins(): boolean {
+    return this.auth.currentUser.role === 'admin' && !this.isMembersView();
+  }
+
+  private listPath(): string {
+    return this.isMembersView() ? '/_users' : '/_admin';
+  }
+
   private navigateToListAfterMutation(): void {
     if (this.usesRouterNavigation()) {
-      this.router.navigate(['/_admin']);
+      this.router.navigate([this.listPath()]);
     }
   }
 

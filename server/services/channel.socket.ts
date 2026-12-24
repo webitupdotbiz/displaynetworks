@@ -52,7 +52,7 @@ type SocketChannelState = {
 
 type UpgradeTarget =
   | { type: 'channel'; channelName: string }
-  | { type: 'users' };
+  | { type: 'users'; id: string; role: 'admin' | 'groupadmin' };
 
 type SocketKind = 'channel' | 'users';
 
@@ -61,7 +61,7 @@ export class ChannelSocketHub {
   private reevaluateTimer: NodeJS.Timeout | null = null;
 
   private readonly channelSubscribers = new Map<string, Set<WebSocket>>();
-  private readonly userSubscribers = new Set<WebSocket>();
+  private readonly userSubscribers = new Map<WebSocket, { id: string; role: 'admin' | 'groupadmin' }>();
   private readonly socketChannel = new Map<WebSocket, string>();
   private readonly socketKind = new Map<WebSocket, SocketKind>();
   private readonly socketTimezones = new Map<WebSocket, string>();
@@ -100,7 +100,7 @@ export class ChannelSocketHub {
 
         this.scheduleCatchUp(ws, target.channelName);
       } else {
-        this.addUsersSubscription(ws);
+        this.addUsersSubscription(ws, target);
       }
 
       ws.on('close', () => {
@@ -152,6 +152,8 @@ export class ChannelSocketHub {
 
   public notifyUserStatusChanged(userId: string, active: boolean): void {
     if (!userId || this.userSubscribers.size === 0) return;
+    const user = readStore(db => db.users.find(candidate => candidate._id === userId));
+    if (!user) return;
 
     const payload: UserStatusUpdatePayload = {
       type: 'user-status',
@@ -161,8 +163,10 @@ export class ChannelSocketHub {
     };
 
     const serialized = JSON.stringify(payload);
-    for (const ws of this.userSubscribers.values()) {
-      this.safeSend(ws, serialized);
+    for (const [ws, subscriber] of this.userSubscribers) {
+      if (user.role === subscriber.id || (subscriber.role === 'admin' && user.role === 'groupadmin')) {
+        this.safeSend(ws, serialized);
+      }
     }
   }
 
@@ -181,10 +185,7 @@ export class ChannelSocketHub {
 
     if (pathname === WS_USERS_PATH || pathname === `${WS_USERS_PATH}/`) {
       const token = searchParams.get('token') ?? '';
-      if (!this.canSubscribeUsers(token)) {
-        return null;
-      }
-      return { type: 'users' };
+      return this.usersSubscription(token);
     }
 
     if (!pathname.startsWith(WS_PATH_PREFIX)) {
@@ -199,16 +200,18 @@ export class ChannelSocketHub {
     return { type: 'channel', channelName: this.normalizeChannelName(decodeURIComponent(rawChannelName)) };
   }
 
-  private canSubscribeUsers(token: string): boolean {
+  private usersSubscription(token: string): Extract<UpgradeTarget, { type: 'users' }> | null {
     const envSecretToken = getJwtSecret('TOKEN_SECRET');
-    if (!token) return false;
+    if (!token) return null;
 
     try {
-      const decoded = jwt.verify(token, envSecretToken) as { user?: { role?: string } };
+      const decoded = jwt.verify(token, envSecretToken) as { user?: { id?: string; role?: string } };
       const role = decoded?.user?.role;
-      return role === 'admin' || role === 'groupadmin';
+      const id = decoded?.user?.id;
+      if (typeof id !== 'string' || !id || (role !== 'admin' && role !== 'groupadmin')) return null;
+      return { type: 'users', id, role };
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -228,8 +231,8 @@ export class ChannelSocketHub {
     this.socketChannel.set(ws, channelName);
   }
 
-  private addUsersSubscription(ws: WebSocket): void {
-    this.userSubscribers.add(ws);
+  private addUsersSubscription(ws: WebSocket, subscriber: Extract<UpgradeTarget, { type: 'users' }>): void {
+    this.userSubscribers.set(ws, subscriber);
     this.socketKind.set(ws, 'users');
   }
 

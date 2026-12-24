@@ -25,6 +25,11 @@
    - Enter the URL to your hosted content, **or**
    - Paste a list of MP4 video URLs
 
+   The administrator can create channels and rules directly without a second
+   account. The menu also provides **Users** for inviting members to the
+   administrator's group and **Group Admins** for inviting administrators of
+   separate groups. Each group shares its own channels and rules.
+
 4. **Deploy your screen(s)**  
    Use the provided `setup-display.sh` to set up displays running Debian, LightDM + Chromium in kiosk mode.  
    Point it to your channel URL.
@@ -134,6 +139,12 @@ npm run e2e:install
 npm run e2e
 ```
 
+The Playwright suite starts its own Angular and API servers on ports 4310 and
+4311 with a temporary database and randomly generated test credentials. It does
+not use the development database. Stop any processes using those ports before
+running it. Use the Node version from `.nvmrc`; run a single browser with
+`npm run e2e -- --project=chromium`.
+
 ---
 
 ## 📦 Production Build
@@ -147,6 +158,17 @@ npm run build
 # Run production server
 npm run start
 ```
+
+### Run with Docker
+
+A single container serves the Angular client, the API, and the WebSocket server on one port (no nginx required). Data is stored in the `dn-data` volume.
+
+```bash
+cp .env.example .env   # set TOKEN_SECRET, REFRESH_TOKEN_SECRET and the admin login
+docker compose up -d --build
+```
+
+Open `http://localhost:3000` (change the host port with `PORT` in `.env`). Put your own TLS-terminating proxy in front if you expose it publicly. Run a single instance only, because the database is a local file.
 
 ---
 

@@ -79,6 +79,17 @@ describe('RuleCtrl with lowdb data', () => {
     await ctrl.getOrderedRules(store.request({ id: admin.id }, {}, admin), list);
     expect(list.json).toHaveBeenCalledWith({ count: 1, rules: [expect.objectContaining({ owner: admin.id })] });
 
+    const member = { id: 'member-id', role: admin.id };
+    const memberChannels = store.response();
+    await channels.getAll(store.request({ id: admin.id }, {}, member), memberChannels);
+    expect(memberChannels.json).toHaveBeenCalledWith({ count: 1, channels: [expect.objectContaining({ name: 'screen' })] });
+    const memberRules = store.response();
+    await ctrl.getOrderedRules(store.request({ id: admin.id }, {}, member), memberRules);
+    expect(memberRules.json).toHaveBeenCalledWith({ count: 1, rules: [expect.objectContaining({ owner: admin.id })] });
+    const foreignRules = store.response();
+    await ctrl.getOrderedRules(store.request({ id: 'other' }, {}, member), foreignRules);
+    expect(foreignRules.status).toHaveBeenCalledWith(403);
+
     const display = store.response();
     await channels.getByNameApplyRules(store.request({ name: 'screen' }), display);
     expect(display.json).toHaveBeenCalledWith(expect.objectContaining({
