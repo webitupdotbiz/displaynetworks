@@ -35,6 +35,7 @@ test('creates, searches, edits, and deletes a persisted channel', async ({ page 
   await page.locator('#confirmEntryModal').getByRole('button', { name: 'Delete' }).click();
   await expect(page).toHaveURL(/\/_channels$/);
   await page.reload();
+  await page.locator('#search-input').pressSequentially(updatedName);
   await expect(page.getByText('There are no entries')).toBeVisible();
   await expect(page.getByText(updatedName, { exact: true })).toHaveCount(0);
 });
