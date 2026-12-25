@@ -104,6 +104,18 @@ new-format snapshot while retaining the previous database file.
 Backups contain sensitive data and must be kept private.  The installer's `restore` and `recover` modes restore before
 starting the server; `recover` also restores configuration from the backup.
 
+If server setup fails, correct the reported problem and rerun the same command,
+including the original `restore` or `recover` argument if used. Setup resumes
+using the saved configuration and selected backup, and refuses to replace an
+unrecognized database or installation. A completed installation cannot be
+rerun as a new installation. When APT reports a corrupt cached package index,
+setup removes the reported index and retries the update.
+
+Setup state and the error log are kept in `/var/lib/displaynetworks-setup`.
+APT output and retry details are written to the error log.
+This directory contains credentials and may contain a backup; keep it private
+and do not remove it while resuming. 
+
 ```bash
 npm run dev
 ```
