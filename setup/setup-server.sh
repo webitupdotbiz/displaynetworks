@@ -5,9 +5,14 @@ exec 3>&1 4>&2 5<&0
 
 APP_DIR=/var/www/displaynetworks
 TARGET_CLEANUP_DIR=""
-SUDOERS_FILE=""
-ERR_LOG="/tmp/dn_error.log"
+ACME_ROOT=/var/www/html
+ACME_PROBE=""
+STATE_DIR=/var/lib/displaynetworks-setup
+ERR_LOG="$STATE_DIR/error.log"
 PROGRESS_PID=""
+PROGRESS_LINE_ACTIVE=false
+STAGE="initialization"
+LOG_READY=false
 
 stop_progress() {
     if [[ -n "$PROGRESS_PID" ]]; then
@@ -20,29 +25,51 @@ stop_progress() {
 cleanup() {
     local exit_code=$?
     stop_progress
-    if [[ -n "$SUDOERS_FILE" && -f "$SUDOERS_FILE" ]]; then
-        rm -f "$SUDOERS_FILE"
+    if [[ -n "$ACME_PROBE" ]]; then
+        rm -f -- "$ACME_PROBE"
     fi
     if [[ -n "$TARGET_CLEANUP_DIR" && -d "$TARGET_CLEANUP_DIR" ]]; then
         rm -rf "$TARGET_CLEANUP_DIR"
     fi
     if [[ $exit_code -ne 0 ]]; then
-        exec 1>&3 2>&4 2>/dev/null || true
-        printf "\n\033[31mUnable to download an application dependency.\033[0m\n"
+        exec 1>&3 2>&4
+        printf "\n\033[31mSetup failed during %s (exit %s).\033[0m\n" "$STAGE" "$exit_code" >&2
+        if [[ "$LOG_READY" == true ]]; then
+            printf "See %s for details. Correct the problem and rerun the same command.\n" "$ERR_LOG" >&2
+        fi
     fi
 }
 
 trap 'cleanup' EXIT
 
 check_apt_update() {
-  if DEBIAN_FRONTEND=noninteractive apt-get -qq update >/dev/null 2>&1; then
+  local lists_dir=/var/lib/apt/lists
+  local update_log="$STATE_DIR/apt-update.log"
+  local line path name
+  local parse_error='^E: Unable to parse package file (.+) \([0-9]+\)$'
+
+  if DEBIAN_FRONTEND=noninteractive apt-get -qq update >"$update_log" 2>&1; then
+    cat "$update_log" >>"$ERR_LOG"
+    rm -f -- "$update_log"
     return 0
   fi
 
-  # Clear stale lists and cached archives only if the first update fails
-  rm -rf /var/lib/apt/lists/*
-  apt-get clean
-  DEBIAN_FRONTEND=noninteractive apt-get -qq update >/dev/null 2>&1
+  cat "$update_log" >>"$ERR_LOG"
+  while IFS= read -r line; do
+    if [[ "$line" =~ $parse_error ]]; then
+      path=${BASH_REMATCH[1]}
+      name=${path#"$lists_dir"/}
+      if [[ "$path" == "$lists_dir/$name" && "$name" =~ ^[[:alnum:]_.%+~-]+$ &&
+            "$name" != lock && -f "$path" && ! -L "$path" ]]; then
+        echo "Removing corrupt cached package index: $path" >>"$ERR_LOG"
+        rm -- "$path"
+      fi
+    fi
+  done <"$update_log"
+  rm -f -- "$update_log"
+
+  echo "Package index update failed; retrying." >>"$ERR_LOG"
+  DEBIAN_FRONTEND=noninteractive apt-get -qq update >>"$ERR_LOG" 2>&1
 }
 
 # Resilient wrapper for apt package installation to handle CDN/network drops
@@ -51,7 +78,7 @@ apt_install() {
     local count=0
     local delay=3
 
-    until DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing "$@"; do
+    until DEBIAN_FRONTEND=noninteractive apt-get install -y --fix-missing "$@" >>"$ERR_LOG" 2>&1; do
         count=$((count + 1))
         if (( count >= retries )); then
             echo "Error: apt-get install failed after $retries attempts for packages: $*" >&2
@@ -70,12 +97,17 @@ ask_var() {
         return 0
     fi
 
+    if [[ "$PROGRESS_LINE_ACTIVE" == true ]]; then
+        printf '\n' >&3
+        PROGRESS_LINE_ACTIVE=false
+    fi
+
     local input=""
     while [[ -z "$input" ]]; do
         if [[ -n "$default_value" ]]; then
             read -r -p "$prompt_text [$default_value]: " input <&5
             input="${input:-$default_value}"
-        else
+                else
             read -r -p "$prompt_text (Required): " input <&5
         fi
 
@@ -119,11 +151,91 @@ if [ "$RECOVER" = true ] && [ "$RESTORE" = true ]; then
     exit 1
 fi
 
-if [[ -f "$APP_DIR/.env-prod" ]]; then
-    echo "Error: .env-prod already exists in $APP_DIR."
-    echo "This script is designed for a fresh installation and should only be run once."
+umask 077
+if [[ -L "$STATE_DIR" ]]; then
+    echo "Error: setup state directory must not be a symlink." >&2
     exit 1
 fi
+mkdir -p "$STATE_DIR"
+if [[ $(stat -c '%u' "$STATE_DIR") != "$EUID" ]]; then
+    echo "Error: setup state directory has an unexpected owner." >&2
+    exit 1
+fi
+chmod 700 "$STATE_DIR"
+exec 9>"$STATE_DIR/lock"
+if ! flock -n 9; then
+    echo "Error: another setup is running." >&2
+    exit 1
+fi
+: >> "$ERR_LOG"
+LOG_READY=true
+
+MODE=fresh
+[[ "$RESTORE" == true ]] && MODE=restore
+[[ "$RECOVER" == true ]] && MODE=recover
+if [[ -L "$APP_DIR" ]]; then
+    echo "Error: application directory must not be a symlink." >&2
+    exit 1
+fi
+if [[ -f "$STATE_DIR/mode" ]]; then
+    if [[ $(<"$STATE_DIR/mode") != "$MODE" ]]; then
+        echo "Error: retry setup using the original installation mode." >&2
+        exit 1
+    fi
+    if [[ -f "$STATE_DIR/complete" ]]; then
+        echo "Setup has already completed; refusing to reinstall." >&2
+        exit 1
+    fi
+else
+    if [[ -e "$STATE_DIR/config" || -e "$STATE_DIR/database.done" || -e "$STATE_DIR/complete" ]]; then
+        echo "Error: incomplete setup state requires manual inspection." >&2
+        exit 1
+    fi
+    if [[ -e "$APP_DIR/.env-prod" || -e "$APP_DIR/data/displaynetworks.jsonl" ||
+          -e "$APP_DIR/data/displaynetworks.json" ]]; then
+        echo "Error: existing installation has no setup state; inspect it manually before proceeding." >&2
+        exit 1
+    fi
+    if [[ -d "$APP_DIR" ]] && [[ -n $(find "$APP_DIR" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+        echo "Error: application directory is not empty; inspect it manually before proceeding." >&2
+        exit 1
+    fi
+    printf '%s\n' "$MODE" > "$STATE_DIR/mode.tmp"
+    mv -f "$STATE_DIR/mode.tmp" "$STATE_DIR/mode"
+fi
+
+save_marker() {
+    : > "$STATE_DIR/$1.tmp"
+    mv -f "$STATE_DIR/$1.tmp" "$STATE_DIR/$1"
+}
+
+load_config() {
+    python3 - "$STATE_DIR/config" "$STATE_DIR/values.tmp" <<'PY'
+import sys
+
+keys = {
+    'PORT', 'DOMAIN', 'TOKEN_SECRET', 'REFRESH_TOKEN_SECRET',
+    'APP_ADMIN_LOGIN_EMAIL', 'APP_ADMIN_LOGIN_PASSWORD', 'APP_USER', 'APP_PASSWORD',
+    'LOWDB_PATH', 'SEND_EMAIL_HOST', 'SEND_EMAIL_PORT', 'SEND_EMAIL_NAME',
+    'SEND_EMAIL_ADDRESS', 'SEND_EMAIL_PASSWORD', 'BACKUP_TYPE', 'BACKUP_HOST',
+    'BACKUP_USER', 'BACKUP_PASSWORD', 'BACKUP_FREQUENCY', 'BACKUP_RETENTION',
+}
+seen = set()
+with open(sys.argv[1], encoding='utf-8') as source, open(sys.argv[2], 'wb') as output:
+    for line in source:
+        key, separator, value = line.rstrip('\n').partition('=')
+        if not separator or key not in keys or key in seen or len(value) < 2 or value[0] != '"' or value[-1] != '"':
+            raise ValueError('Invalid saved setup configuration')
+        seen.add(key)
+        output.write(key.encode() + b'\0' + value[1:-1].encode() + b'\0')
+if seen != keys:
+    raise ValueError('Incomplete saved setup configuration')
+PY
+    while IFS= read -r -d '' key && IFS= read -r -d '' value; do
+        export "$key=$value"
+    done < "$STATE_DIR/values.tmp"
+    rm -f "$STATE_DIR/values.tmp"
+}
 
 check_domain_ip() {
     local domain=${1:-}
@@ -207,6 +319,58 @@ PY
 }
 
 TOTAL_STEPS=13
+fetch_backup() {
+    local name hash
+    OBSCURED_PASS=$(rclone obscure "$BACKUP_PASSWORD") || return 1
+    export RCLONE_CONFIG_MYREMOTE_TYPE="$BACKUP_TYPE"
+    export RCLONE_CONFIG_MYREMOTE_HOST="$BACKUP_HOST"
+    export RCLONE_CONFIG_MYREMOTE_USER="$BACKUP_USER"
+    export RCLONE_CONFIG_MYREMOTE_PASS="$OBSCURED_PASS"
+
+    if [[ ! -f "$STATE_DIR/backup.name" ]]; then
+        RAW_BACKUPS=$(rclone --config /dev/null lsf "myremote:" --include "backup_*.zip" --files-only)
+        name=$(printf '%s\n' "$RAW_BACKUPS" | sort -r | sed -n '1p')
+        if [[ ! "$name" =~ ^backup_[a-zA-Z0-9_.-]+\.zip$ ]]; then
+            echo "Error: no valid backup found on remote." >&2
+            return 1
+        fi
+        printf '%s\n' "$name" > "$STATE_DIR/backup.name.tmp"
+        mv -f "$STATE_DIR/backup.name.tmp" "$STATE_DIR/backup.name"
+    fi
+    name=$(<"$STATE_DIR/backup.name")
+    if [[ ! "$name" =~ ^backup_[a-zA-Z0-9_.-]+\.zip$ ]]; then
+        echo "Error: invalid saved backup name." >&2
+        return 1
+    fi
+    if [[ ! -f "$STATE_DIR/backup.zip" ]]; then
+        TARGET_CLEANUP_DIR=$(mktemp -d "$STATE_DIR/download.XXXXXXXX")
+        if ! rclone --config /dev/null copy "myremote:$name" "$TARGET_CLEANUP_DIR" -q; then
+            echo "error: failed to download backup." >&2
+            return 1
+        fi
+        unzip -tq "$TARGET_CLEANUP_DIR/$name" >/dev/null
+        mv "$TARGET_CLEANUP_DIR/$name" "$STATE_DIR/backup.zip"
+        rm -rf "$TARGET_CLEANUP_DIR"
+        TARGET_CLEANUP_DIR=""
+    fi
+    if ! unzip -tq "$STATE_DIR/backup.zip" >/dev/null ||
+       ! unzip -p "$STATE_DIR/backup.zip" format.txt | grep -qx 'displaynetworks-lowdb-v2'; then
+        echo "Error: invalid or unsupported backup." >&2
+        return 1
+    fi
+    hash=$(sha256sum "$STATE_DIR/backup.zip")
+    hash=${hash%% *}
+    if [[ -f "$STATE_DIR/backup.sha256" ]]; then
+        [[ $(<"$STATE_DIR/backup.sha256") == "$hash" ]] || {
+            echo "Error: saved backup has changed." >&2
+            return 1
+        }
+    else
+        printf '%s\n' "$hash" > "$STATE_DIR/backup.sha256.tmp"
+        mv -f "$STATE_DIR/backup.sha256.tmp" "$STATE_DIR/backup.sha256"
+    fi
+}
+
 if [ "$RECOVER" = true ]; then
     TOTAL_STEPS=17
 fi
@@ -223,6 +387,7 @@ draw_progress() {
       "$filled" "========================================" \
       "$empty" "                                        " \
       "$percent" "$1" >&3
+    PROGRESS_LINE_ACTIVE=true
 }
 
 show_progress() {
@@ -233,6 +398,7 @@ show_progress() {
 start_progress() {
     if [[ -t 3 ]]; then
         (
+            exec 9>&-
             while :; do
                 for frame in '|' '/' '-' '\'; do
                     printf '\033[s\r\033[48C%s\033[u' "$frame" >&3
@@ -246,12 +412,18 @@ start_progress() {
 
 draw_progress "Checking package updates"
 start_progress
+STAGE="package updates"
 check_apt_update
+STAGE="setup dependencies"
+apt_install python3 openssl
 show_progress "Package updates checked"
 stop_progress
-printf '\n' >&3
 
-if [ "$RECOVER" = true ]; then
+if [[ -f "$STATE_DIR/config" ]]; then
+    load_config
+    draw_progress "Resuming installation"
+    start_progress
+elif [ "$RECOVER" = true ]; then
     ask_var "BACKUP_TYPE" "rclone type" "ftp"
     ask_var "BACKUP_HOST" "Backup Host" ""
     ask_var "BACKUP_USER" "Backup User" ""
@@ -259,46 +431,17 @@ if [ "$RECOVER" = true ]; then
 
     draw_progress "Installing recovery dependencies"
     start_progress
-    DEBIAN_FRONTEND=noninteractive apt-get -qq -o=Dpkg::Use-Pty=0 install -y --fix-missing gnupg curl zip unzip rclone python3 >/dev/null 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get -qq -o=Dpkg::Use-Pty=0 install -y --fix-missing gnupg curl zip unzip rclone python3 >>"$ERR_LOG" 2>&1
 
     show_progress "Finding latest backup"
-    TARGET_CLEANUP_DIR=$(mktemp -d)
-
-    OBSCURED_PASS=$(rclone obscure "$BACKUP_PASSWORD" 2>/dev/null) || {
-        echo "error: failed to process backup password." >&2
-        exit 1
-    }
-
-    export RCLONE_CONFIG_MYREMOTE_TYPE="$BACKUP_TYPE"
-    export RCLONE_CONFIG_MYREMOTE_HOST="$BACKUP_HOST"
-    export RCLONE_CONFIG_MYREMOTE_USER="$BACKUP_USER"
-    export RCLONE_CONFIG_MYREMOTE_PASS="$OBSCURED_PASS"
-
-    RAW_BACKUPS=$(rclone --config /dev/null lsf "myremote:" --include "backup_*.zip" --files-only 2>/dev/null) || {
-        echo "error: failed to reach remote backup storage." >&2
-        exit 1
-    }
-
-    LATEST_BACKUP=$(printf '%s\n' "$RAW_BACKUPS" | sort -r | head -n 1)
-
-    if [ -z "$LATEST_BACKUP" ]; then
-        echo "error: no backups found on remote." >&2
-        exit 1
-    fi
-
     show_progress "Downloading backup"
-    rclone --config /dev/null copy "myremote:$LATEST_BACKUP" "$TARGET_CLEANUP_DIR" -q >/dev/null 2>&1 || {
-        echo "error: failed to download backup." >&2
-        exit 1
-    }
+    fetch_backup
     show_progress "Validating backup"
-    if ! unzip -tq "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" >/dev/null 2>&1 ||
-       ! unzip -p "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" format.txt 2>/dev/null | grep -qx 'displaynetworks-lowdb-v2' ||
-       ! unzip -p "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" app.env 2>/dev/null > "$TARGET_CLEANUP_DIR/app.env"; then
+    if ! unzip -p "$STATE_DIR/backup.zip" app.env 2>/dev/null > "$STATE_DIR/recovery.env.tmp"; then
         echo "error: invalid or unsupported lowdb backup archive." >&2
         exit 1
     fi
-    python3 - "$TARGET_CLEANUP_DIR/app.env" "$TARGET_CLEANUP_DIR/env-values" <<'PY'
+    python3 - "$STATE_DIR/recovery.env.tmp" "$STATE_DIR/values.tmp" <<'PY'
 import sys
 
 allowed = {
@@ -320,7 +463,8 @@ PY
     while IFS= read -r -d '' key && IFS= read -r -d '' value; do
         printf -v "$key" '%s' "$value"
         export "$key"
-    done < "$TARGET_CLEANUP_DIR/env-values"
+    done < "$STATE_DIR/values.tmp"
+    rm -f "$STATE_DIR/recovery.env.tmp" "$STATE_DIR/values.tmp"
     show_progress "Backup ready"
 else
     ask_var "DOMAIN" "Enter Domain" ""
@@ -361,58 +505,127 @@ for key in PORT DOMAIN TOKEN_SECRET REFRESH_TOKEN_SECRET APP_ADMIN_LOGIN_EMAIL \
     fi
 done
 
+if [[ ! "$DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ||
+      ! "$APP_USER" =~ ^[a-z_][a-z0-9_-]*$ || "$APP_USER" == root ]]; then
+    echo "Error: invalid domain or application username." >&2
+    exit 1
+fi
+
+if [[ ! -f "$STATE_DIR/config" ]]; then
+    python3 - "$STATE_DIR/config.tmp" <<'PY'
+import os
+import sys
+
+keys = (
+    'PORT', 'DOMAIN', 'TOKEN_SECRET', 'REFRESH_TOKEN_SECRET',
+    'APP_ADMIN_LOGIN_EMAIL', 'APP_ADMIN_LOGIN_PASSWORD', 'APP_USER', 'APP_PASSWORD',
+    'LOWDB_PATH', 'SEND_EMAIL_HOST', 'SEND_EMAIL_PORT', 'SEND_EMAIL_NAME',
+    'SEND_EMAIL_ADDRESS', 'SEND_EMAIL_PASSWORD', 'BACKUP_TYPE', 'BACKUP_HOST',
+    'BACKUP_USER', 'BACKUP_PASSWORD', 'BACKUP_FREQUENCY', 'BACKUP_RETENTION',
+)
+with open(sys.argv[1], 'w', encoding='utf-8') as output:
+    for key in keys:
+        output.write(f'{key}="{os.environ[key]}"\n')
+PY
+    mv -f "$STATE_DIR/config.tmp" "$STATE_DIR/config"
+fi
+
+if [[ "$MODE" != fresh && ! -f "$STATE_DIR/database.done" ]]; then
+    STAGE="backup dependencies"
+    apt_install rclone unzip
+    STAGE="backup download"
+    fetch_backup
+fi
+
 # Redirect standard output and capture stderr to error log
-exec 1>/dev/null 2>"$ERR_LOG"
+exec 1>>"$ERR_LOG" 2>&1
+LOG_READY=true
 
 show_progress
+STAGE="domain verification"
 check_domain_ip "$DOMAIN"
 
 show_progress
+STAGE="system packages"
 mkdir -p "$APP_DIR"
 
 show_progress
 apt_install gnupg curl python3 zip unzip wget rclone
 
 show_progress
-mkdir -p /var/www/html
-chown -R www-data:www-data /var/www/html
-chmod -R 755 /var/www/html
+STAGE="challenge webroot"
+ACME_CHALLENGE_DIR="$ACME_ROOT/.well-known/acme-challenge"
+mkdir -p "$ACME_CHALLENGE_DIR"
+chmod a+x "$(dirname "$ACME_ROOT")" "$ACME_ROOT" "$ACME_ROOT/.well-known" "$ACME_CHALLENGE_DIR"
 
 apt_install build-essential libssl-dev nginx certbot python3-certbot-nginx
 show_progress
 
 NGINX_CONFIG="/etc/nginx/sites-available/$DOMAIN"
+STAGE="nginx and certificate"
+if [[ ! -f "$STATE_DIR/nginx.done" ]]; then
+if [[ ! -f "$STATE_DIR/nginx.intent" && ( -e "$NGINX_CONFIG" || -L "$NGINX_CONFIG" ) ]]; then
+    echo "Error: nginx configuration already exists for $DOMAIN." >&2
+    exit 1
+fi
+if [[ ! -f "$STATE_DIR/nginx.intent" && ( -e "/etc/nginx/sites-enabled/$DOMAIN" || -L "/etc/nginx/sites-enabled/$DOMAIN" ) ]]; then
+    echo "Error: enabled nginx configuration already exists for $DOMAIN." >&2
+    exit 1
+fi
+save_marker nginx.intent
+validate_nginx_candidate() {
+    printf 'events {}\nhttp { include %s; }\n' "$1" > "$STATE_DIR/nginx-test.conf"
+    nginx -t -c "$STATE_DIR/nginx-test.conf"
+}
 
-cat <<EOF > "$NGINX_CONFIG"
+cat <<EOF > "$NGINX_CONFIG.setup-tmp"
 server {
     listen 80;
     server_name $DOMAIN;
 
     location /.well-known/acme-challenge/ {
-        root /var/www/html;
+        root $ACME_ROOT;
     }
 }
 EOF
+validate_nginx_candidate "$NGINX_CONFIG.setup-tmp"
+mv -f "$NGINX_CONFIG.setup-tmp" "$NGINX_CONFIG"
 
 ln -sf "$NGINX_CONFIG" /etc/nginx/sites-enabled/
-rm -f /etc/nginx/sites-enabled/default
-
+nginx -t
+systemctl enable nginx --now
 systemctl reload nginx
 
-rm -rf /etc/letsencrypt/accounts/acme-v02.api.letsencrypt.org/directory/*
-certbot register --agree-tos --non-interactive -m "$APP_ADMIN_LOGIN_EMAIL" || true
-sleep 3
+STAGE="challenge webroot verification"
+ACME_PROBE=$(mktemp "$ACME_CHALLENGE_DIR/dn-setup-XXXXXXXX")
+printf '%s\n' 'displaynetworks-acme-probe' > "$ACME_PROBE"
+chmod 644 "$ACME_PROBE"
+if ! response=$(curl --noproxy '*' -fsS --connect-timeout 5 --max-time 10 \
+    --resolve "$DOMAIN:80:127.0.0.1" "http://$DOMAIN/.well-known/acme-challenge/${ACME_PROBE##*/}"); then
+    echo "Error: nginx cannot serve the ACME challenge from $ACME_CHALLENGE_DIR." >&2
+    exit 1
+fi
+if [[ "$response" != 'displaynetworks-acme-probe' ]]; then
+    echo "Error: nginx returned an unexpected response for the ACME challenge." >&2
+    exit 1
+fi
+rm -f -- "$ACME_PROBE"
+ACME_PROBE=""
 
 show_progress
-certbot certonly --webroot -w /var/www/html -d "$DOMAIN" --non-interactive --agree-tos -m "$APP_ADMIN_LOGIN_EMAIL"
+STAGE="certificate issuance"
+(
+    umask 022
+    certbot certonly --webroot -w "$ACME_ROOT" -d "$DOMAIN" --non-interactive --agree-tos --keep-until-expiring -m "$APP_ADMIN_LOGIN_EMAIL"
+)
 
-cat <<EOF > "$NGINX_CONFIG"
+cat <<EOF > "$NGINX_CONFIG.setup-tmp"
 server {
     listen 80;
     server_name $DOMAIN;
 
     location /.well-known/acme-challenge/ {
-        root /var/www/html;
+        root $ACME_ROOT;
     }
 
     return 301 https://\$host\$request_uri;
@@ -484,15 +697,31 @@ server {
 }
 EOF
 
+validate_nginx_candidate "$NGINX_CONFIG.setup-tmp"
+mv -f "$NGINX_CONFIG.setup-tmp" "$NGINX_CONFIG"
+nginx -t
 systemctl reload nginx
+save_marker nginx.done
+else
+    nginx -t
+    systemctl enable nginx --now
+    systemctl reload nginx
+fi
 
 show_progress
+STAGE="system services"
 apt_install cron
 systemctl enable cron --now 
 
 apt_install fail2ban
 
-cat <<EOF > /etc/fail2ban/jail.local
+if [[ ! -f "$STATE_DIR/fail2ban.intent" &&
+      ( -e /etc/fail2ban/jail.d/displaynetworks.local || -L /etc/fail2ban/jail.d/displaynetworks.local ) ]]; then
+    echo "Error: Display Networks fail2ban configuration already exists." >&2
+    exit 1
+fi
+save_marker fail2ban.intent
+cat <<EOF > /etc/fail2ban/jail.d/displaynetworks.local.setup-tmp
 [nginx-http-auth]
 enabled = true
 port = http,https
@@ -506,12 +735,15 @@ logpath = /var/log/nginx/access.log
 maxretry = 5
 bantime = 7200
 EOF
+mv -f /etc/fail2ban/jail.d/displaynetworks.local.setup-tmp /etc/fail2ban/jail.d/displaynetworks.local
 
 systemctl restart fail2ban
 
 apt_install logrotate
 
-cat <<EOF > /etc/logrotate.d/nginx
+if [[ ! -e /etc/logrotate.d/nginx || -f "$STATE_DIR/logrotate.intent" ]]; then
+save_marker logrotate.intent
+cat <<EOF > /etc/logrotate.d/nginx.setup-tmp
 /var/log/nginx/*.log {
     daily
     missingok
@@ -528,54 +760,98 @@ cat <<EOF > /etc/logrotate.d/nginx
     endscript
 }
 EOF
-
-show_progress
-umask 077
-python3 - "$APP_DIR/.env-prod" <<'PY'
-import os
-import sys
-
-keys = (
-    'PORT', 'DOMAIN', 'TOKEN_SECRET', 'REFRESH_TOKEN_SECRET',
-    'APP_ADMIN_LOGIN_EMAIL', 'APP_ADMIN_LOGIN_PASSWORD', 'APP_USER', 'APP_PASSWORD',
-    'LOWDB_PATH', 'SEND_EMAIL_HOST', 'SEND_EMAIL_PORT', 'SEND_EMAIL_NAME',
-    'SEND_EMAIL_ADDRESS', 'SEND_EMAIL_PASSWORD', 'BACKUP_TYPE', 'BACKUP_HOST',
-    'BACKUP_USER', 'BACKUP_PASSWORD', 'BACKUP_FREQUENCY', 'BACKUP_RETENTION',
-)
-values = [(key, os.environ[key]) for key in keys]
-for key, value in values:
-    if any(part in value for part in ('"', '\n', '\r', '\\n', '\\r')):
-        raise ValueError(f'{key} contains characters unsupported by the environment file')
-with open(sys.argv[1], 'x', encoding='utf-8') as output:
-    for key, value in values:
-        output.write(f'{key}="{value}"\n')
-PY
-umask 022
-
-show_progress
-useradd -m -s /bin/bash "$APP_USER" || true
-echo "$APP_USER:$APP_PASSWORD" | chpasswd
-
-apt_install sudo
-mkdir -p /etc/sudoers.d
-
-SUDOERS_FILE="/etc/sudoers.d/$APP_USER"
-cat <<EOF > "$SUDOERS_FILE"
-$APP_USER ALL=(ALL) NOPASSWD: ALL
-EOF
-
-chown -R "$APP_USER":"$APP_USER" "$APP_DIR"
-
-if [ "$RECOVER" = true ]; then
-  chown -R "$APP_USER":"$APP_USER" "$TARGET_CLEANUP_DIR"
+mv -f /etc/logrotate.d/nginx.setup-tmp /etc/logrotate.d/nginx
 fi
 
 show_progress
-sudo -i -u "$APP_USER" APP_DIR="$APP_DIR" PORT="$PORT" BACKUP_FREQUENCY="$BACKUP_FREQUENCY" APP_USER="$APP_USER" RECOVER="$RECOVER" RESTORE="$RESTORE" TARGET_CLEANUP_DIR="$TARGET_CLEANUP_DIR" LATEST_BACKUP="${LATEST_BACKUP:-}" bash << 'EOF'
-set -e
+STAGE="application configuration"
+if [[ -e "$APP_DIR/.env-prod" ]]; then
+    if ! cmp -s "$STATE_DIR/config" "$APP_DIR/.env-prod"; then
+        echo "Error: existing application configuration differs from saved setup state." >&2
+        exit 1
+    fi
+else
+    install -m 600 "$STATE_DIR/config" "$APP_DIR/.env-prod.tmp"
+    mv -f "$APP_DIR/.env-prod.tmp" "$APP_DIR/.env-prod"
+fi
 
+show_progress
+STAGE="application account"
+apt_install sudo
+if [[ ! -f "$STATE_DIR/user.intent" ]]; then
+    if id "$APP_USER" >/dev/null 2>&1; then
+        echo "Error: application user already exists; refusing to alter it." >&2
+        exit 1
+    fi
+    save_marker user.intent
+fi
+if ! id "$APP_USER" >/dev/null 2>&1; then
+    if [[ -f "$STATE_DIR/user.done" ]]; then
+        echo "Error: the setup application user no longer exists." >&2
+        exit 1
+    fi
+    useradd -m -s /bin/bash "$APP_USER"
+fi
+APP_UID=$(id -u "$APP_USER")
+APP_GROUP=$(id -gn "$APP_USER")
+if [[ -f "$STATE_DIR/user.uid" ]]; then
+    if [[ $(<"$STATE_DIR/user.uid") != "$APP_UID" ]]; then
+        echo "Error: the application user identity has changed." >&2
+        exit 1
+    fi
+else
+    printf '%s\n' "$APP_UID" > "$STATE_DIR/user.uid.tmp"
+    mv -f "$STATE_DIR/user.uid.tmp" "$STATE_DIR/user.uid"
+fi
+if [[ ! -f "$STATE_DIR/user.done" ]]; then
+    echo "$APP_USER:$APP_PASSWORD" | chpasswd
+    save_marker user.done
+fi
+chown "$APP_USER":"$APP_GROUP" "$APP_DIR" "$APP_DIR/.env-prod"
+
+show_progress
+STAGE="application deployment"
+if [[ ! -f "$STATE_DIR/release.done" ]]; then
+if [[ ! -f "$STATE_DIR/release.zip" ]]; then
+    wget -O "$STATE_DIR/release.zip.tmp" https://github.com/webitupdotbiz/displaynetworks/releases/download/v2.0.2/displaynetworks.zip
+    unzip -tq "$STATE_DIR/release.zip.tmp" >/dev/null
+    mv -f "$STATE_DIR/release.zip.tmp" "$STATE_DIR/release.zip"
+fi
+python3 - "$STATE_DIR/release.zip" <<'PY'
+import stat
+import sys
+import zipfile
+from pathlib import PurePosixPath
+
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    for item in archive.infolist():
+        path = PurePosixPath(item.filename)
+        if (path.is_absolute() or '..' in path.parts or not path.parts or
+                path.parts[0] in ('data', '.env-prod') or
+                path.parts[0].startswith('.setup') or
+                stat.S_ISLNK(item.external_attr >> 16)):
+            raise ValueError(f'Unsafe release archive entry: {item.filename}')
+    bad = archive.testzip()
+    if bad:
+        raise ValueError(f'Corrupt release archive entry: {bad}')
+PY
+release_hash=$(sha256sum "$STATE_DIR/release.zip")
+release_hash=${release_hash%% *}
+if [[ -f "$STATE_DIR/release.sha256" ]]; then
+    [[ $(<"$STATE_DIR/release.sha256") == "$release_hash" ]] || {
+        echo "Error: saved release archive has changed." >&2
+        exit 1
+    }
+else
+    printf '%s\n' "$release_hash" > "$STATE_DIR/release.sha256.tmp"
+    mv -f "$STATE_DIR/release.sha256.tmp" "$STATE_DIR/release.sha256"
+fi
+install -o "$APP_USER" -g "$APP_GROUP" -m 600 "$STATE_DIR/release.zip" "$APP_DIR/.setup-release.zip"
+sudo -i -u "$APP_USER" APP_DIR="$APP_DIR" bash 9>&- << 'EOF'
+set -eo pipefail
 cd "$APP_DIR"
-
+umask 022
+if [[ ! -s "$HOME/.nvm/nvm.sh" ]]; then
 for attempt in 1 2 3; do
     if curl -6 -fsSL --retry 2 --retry-delay 2 https://raw.githubusercontent.com/nvm-sh/nvm/HEAD/install.sh | bash; then
         break
@@ -589,15 +865,13 @@ for attempt in 1 2 3; do
     fi
     sleep 3
 done
+fi
 
 export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
 [ -s "$NVM_DIR/bash_completion" ] && . "$NVM_DIR/bash_completion"
 
-LATEST_ZIP_URL=https://github.com/webitupdotbiz/displaynetworks/releases/download/v2.0.2/displaynetworks.zip
-wget -O app.zip "$LATEST_ZIP_URL"
-unzip -o app.zip
-rm -f app.zip
+unzip -o .setup-release.zip
 
 if [ ! -f dist/server/store.js ] ||
    ! grep -q 'displaynetworks-lowdb-v2' sys/restore.sh ||
@@ -611,30 +885,83 @@ nvm install
 nvm use
 
 npm ci --omit=dev
+EOF
+save_marker release.done
+rm -f "$APP_DIR/.setup-release.zip"
+fi
 
-if [ -e "$APP_DIR/data/displaynetworks.json" ]; then
+STAGE="database initialization"
+if [[ -e "$APP_DIR/data/displaynetworks.json" ]]; then
     echo "Error: existing lowdb 7 JSON data is not supported; fresh installations only." >&2
     exit 1
 fi
-
-if [ "$RECOVER" = true ]; then
-    bash sys/restore.sh --offline -file "$TARGET_CLEANUP_DIR/$LATEST_BACKUP"
-elif [ "$RESTORE" = true ]; then
-    bash sys/restore.sh --offline -latest
-else
-    if [ -e "$APP_DIR/data/displaynetworks.jsonl" ]; then
-        echo "Error: lowdb data already exists; refusing to overwrite or reuse it during fresh installation." >&2
+DATABASE="$APP_DIR/data/displaynetworks.jsonl"
+STAGED_DATABASE="$APP_DIR/data/.setup-database.jsonl"
+if [[ ! -f "$STATE_DIR/database.done" ]]; then
+    if [[ ! -f "$STATE_DIR/database.sha256" ]]; then
+        if [[ -e "$DATABASE" ]]; then
+            echo "Error: existing database has no setup provenance." >&2
+            exit 1
+        fi
+        mkdir -p "$APP_DIR/data"
+        chown "$APP_USER":"$APP_GROUP" "$APP_DIR/data"
+        rm -f "$STAGED_DATABASE"
+        if [[ "$MODE" != fresh ]]; then
+            install -o "$APP_USER" -g "$APP_GROUP" -m 600 "$STATE_DIR/backup.zip" "$APP_DIR/.setup-backup.zip"
+        fi
+        sudo -i -u "$APP_USER" APP_DIR="$APP_DIR" MODE="$MODE" STAGED_DATABASE="$STAGED_DATABASE" bash 9>&- <<'EOF'
+set -e
+cd "$APP_DIR"
+umask 077
+export NVM_DIR="$HOME/.nvm"
+. "$NVM_DIR/nvm.sh"
+nvm use
+if [[ "$MODE" != fresh ]]; then
+    unzip -p .setup-backup.zip database.jsonl > "$STAGED_DATABASE"
+    test -s "$STAGED_DATABASE"
+fi
+LOWDB_PATH="$STAGED_DATABASE" NODE_ENV=production node --input-type=module -e "
+    import dotenv from 'dotenv';
+    import { initializeStore } from './dist/server/store.js';
+    dotenv.config({ path: '.env-prod' });
+    await initializeStore();
+"
+EOF
+        hash=$(sha256sum "$STAGED_DATABASE")
+        printf '%s\n' "${hash%% *}" > "$STATE_DIR/database.sha256.tmp"
+        mv -f "$STATE_DIR/database.sha256.tmp" "$STATE_DIR/database.sha256"
+    fi
+    if [[ ! -f "$STAGED_DATABASE" ]]; then
+        echo "Error: staged database is missing; inspect setup state manually." >&2
         exit 1
     fi
-    NODE_ENV=production node --input-type=module -e "
-      import 'dotenv/config';
-      import dotenv from 'dotenv';
-      import { initializeStore } from './dist/server/store.js';
-      dotenv.config({ path: '.env-prod' });
-      await initializeStore();
-    "
+    hash=$(sha256sum "$STAGED_DATABASE")
+    if [[ "${hash%% *}" != "$(<"$STATE_DIR/database.sha256")" ]]; then
+        echo "Error: staged database changed; inspect setup state manually." >&2
+        exit 1
+    fi
+    if [[ ! -e "$DATABASE" ]]; then
+        ln "$STAGED_DATABASE" "$DATABASE"
+    elif ! cmp -s "$STAGED_DATABASE" "$DATABASE"; then
+        echo "Error: existing database differs from staged setup database." >&2
+        exit 1
+    fi
+    save_marker database.done
+    rm -f "$STAGED_DATABASE" "$APP_DIR/.setup-backup.zip"
+elif [[ ! -s "$DATABASE" ]]; then
+    echo "Error: setup database is missing or empty." >&2
+    exit 1
 fi
+rm -f "$STAGED_DATABASE" "$APP_DIR/.setup-backup.zip"
 
+STAGE="application service"
+sudo -i -u "$APP_USER" APP_DIR="$APP_DIR" PORT="$PORT" BACKUP_FREQUENCY="$BACKUP_FREQUENCY" bash 9>&- << 'EOF'
+set -e
+cd "$APP_DIR"
+umask 077
+export NVM_DIR="$HOME/.nvm"
+. "$NVM_DIR/nvm.sh"
+nvm use
 cat <<EOC > pm2.config.cjs
 module.exports = {
   apps: [
@@ -651,35 +978,110 @@ module.exports = {
 };
 EOC
 
-npm install -g pm2
+if ! command -v pm2 >/dev/null; then
+    npm install -g pm2
+fi
 
-pm2 start pm2.config.cjs
+trap 'rm -f -- .setup-pm2.json' EXIT
+if ! pm2 ping; then
+    echo "Error: unable to start or connect to PM2." >&2
+    exit 1
+fi
+if ! pm2 --silent jlist > .setup-pm2.json; then
+    echo "Error: unable to query PM2 processes." >&2
+    exit 1
+fi
+PM2_ACTION=$(node --input-type=module - "$APP_DIR" <<'JS'
+import fs from 'node:fs';
+import path from 'node:path';
+const content = fs.readFileSync('.setup-pm2.json', 'utf8');
+let list;
+try {
+  list = JSON.parse(content);
+} catch (error) {
+  if (!(error instanceof SyntaxError)) throw error;
+  throw new Error('PM2 returned an invalid JSON process list', { cause: error });
+}
+if (!Array.isArray(list)) throw new Error('PM2 process list is not an array');
+const processes = list.filter(entry => entry && entry.name === 'displaynetworks');
+if (processes.length > 1 || processes.some(entry =>
+    !entry.pm2_env || entry.pm2_env.pm_cwd !== process.argv[2] ||
+    entry.pm2_env.pm_exec_path !== path.join(process.argv[2], 'dist/server/app.js'))) {
+  throw new Error('Conflicting PM2 process already exists');
+}
+console.log(processes.length ? 'restart' : 'start');
+JS
+)
+rm -f .setup-pm2.json
+if [[ "$PM2_ACTION" == start ]]; then
+    pm2 start pm2.config.cjs
+else
+    pm2 restart displaynetworks --update-env
+fi
 pm2 save
 
-sudo env PATH="$PATH:$NVM_BIN" "$NVM_BIN/pm2" startup systemd -u "$APP_USER" --hp "/home/$APP_USER"
-
 NEW_JOB="$BACKUP_FREQUENCY /bin/bash $APP_DIR/sys/backup.sh"
-(crontab -l 2>/dev/null | grep -v "sys/backup.sh" || true; echo "$NEW_JOB") | crontab -
+if ! crontab -l > .setup-crontab 2> .setup-crontab-error; then
+    grep -q '^no crontab for ' .setup-crontab-error || {
+        cat .setup-crontab-error >&2
+        exit 1
+    }
+fi
+sed '/ # displaynetworks-setup$/d' .setup-crontab > .setup-crontab-new
+printf '%s # displaynetworks-setup\n' "$NEW_JOB" >> .setup-crontab-new
+crontab .setup-crontab-new
+rm -f .setup-crontab .setup-crontab-new .setup-crontab-error
 
 EOF
 
-rm -f "$SUDOERS_FILE"
-SUDOERS_FILE=""
+PM2_BIN=$(sudo -i -u "$APP_USER" APP_DIR="$APP_DIR" bash 9>&- <<'EOF'
+set -e
+export NVM_DIR="$HOME/.nvm"
+. "$NVM_DIR/nvm.sh"
+cd "$APP_DIR"
+nvm use >/dev/null
+if ! command -v pm2; then
+    echo "Error: PM2 was not found after loading the application Node version." >&2
+    exit 1
+fi
+EOF
+)
+APP_HOME=$(getent passwd "$APP_USER" | cut -d: -f6)
+env PATH="$(dirname "$PM2_BIN"):$PATH" "$PM2_BIN" startup systemd -u "$APP_USER" --hp "$APP_HOME" 9>&-
 
 show_progress
-chmod -R o+r "$APP_DIR/dist/public/browser"
+chmod 755 "$APP_DIR"
+chmod -R o+rX "$APP_DIR/dist/public/browser"
 chgrp -R www-data "$APP_DIR/dist/public/browser"
 
-ln -sf $APP_DIR/sys/backup.sh /usr/local/bin/dnbackup
-ln -sf $APP_DIR/sys/restore.sh /usr/local/bin/dnrestore
-ln -sf $APP_DIR/sys/update.sh /usr/local/bin/dnupdate
+for command in backup restore update; do
+    target="/usr/local/bin/dn$command"
+    source="$APP_DIR/sys/$command.sh"
+    if [[ -L "$target" && $(readlink "$target") == "$source" ]]; then
+        continue
+    fi
+    if [[ -e "$target" || -L "$target" ]]; then
+        echo "Error: $target already exists and is not owned by this installation." >&2
+        exit 1
+    fi
+    ln -s "$source" "$target"
+done
 
 show_progress
+STAGE="automatic updates"
 apt_install unattended-upgrades apt-listchanges apt-config-auto-update
-dpkg-reconfigure --frontend noninteractive unattended-upgrades
 
 DISTRO_CODENAME=$(source /etc/os-release && echo "$VERSION_CODENAME")
-cat <<EOF > /etc/apt/apt.conf.d/50unattended-upgrades
+if [[ ! -f "$STATE_DIR/updates.intent" &&
+      ( -e /etc/apt/apt.conf.d/52displaynetworks-unattended-upgrades ||
+        -L /etc/apt/apt.conf.d/52displaynetworks-unattended-upgrades ||
+        -e /etc/apt/apt.conf.d/21displaynetworks-auto-upgrades ||
+        -L /etc/apt/apt.conf.d/21displaynetworks-auto-upgrades ) ]]; then
+    echo "Error: Display Networks automatic update configuration already exists." >&2
+    exit 1
+fi
+save_marker updates.intent
+cat <<EOF > /etc/apt/apt.conf.d/52displaynetworks-unattended-upgrades.setup-tmp
 Unattended-Upgrade::Origins-Pattern {
     "origin=Debian,codename=$DISTRO_CODENAME,label=Debian";
     "o=Debian,n=$DISTRO_CODENAME,l=Debian-Security";
@@ -689,15 +1091,34 @@ Unattended-Upgrade::Automatic-Reboot "true";
 Unattended-Upgrade::Automatic-Reboot-Time "02:00";
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
 EOF
+mv -f /etc/apt/apt.conf.d/52displaynetworks-unattended-upgrades.setup-tmp /etc/apt/apt.conf.d/52displaynetworks-unattended-upgrades
 
-cat <<EOF > /etc/apt/apt.conf.d/20auto-upgrades
+cat <<EOF > /etc/apt/apt.conf.d/21displaynetworks-auto-upgrades.setup-tmp
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Download-Upgradeable-Packages "1";
 APT::Periodic::AutocleanInterval "7";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
+mv -f /etc/apt/apt.conf.d/21displaynetworks-auto-upgrades.setup-tmp /etc/apt/apt.conf.d/21displaynetworks-auto-upgrades
 
-rm -f "$ERR_LOG"
+STAGE="service verification"
+nginx -t
+systemctl is-active --quiet nginx
+healthy=false
+for attempt in {1..10}; do
+    status=$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 3 \
+        --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/_api/users") || status=""
+    if [[ "$status" == 403 ]]; then
+        healthy=true
+        break
+    fi
+    sleep 2
+done
+if [[ "$healthy" != true ]]; then
+    echo "Error: HTTPS application health check failed (HTTP ${status:-unavailable})." >&2
+    exit 1
+fi
+save_marker complete
 stop_progress
 printf "\r\033[K\033[32m[========================================]\033[0m 100%%\n\n" >&3
 
