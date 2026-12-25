@@ -7,10 +7,19 @@ APP_DIR=/var/www/displaynetworks
 TARGET_CLEANUP_DIR=""
 SUDOERS_FILE=""
 ERR_LOG="/tmp/dn_error.log"
+PROGRESS_PID=""
 
-# Global exit trap for guaranteed resource cleanup and error handling
+stop_progress() {
+    if [[ -n "$PROGRESS_PID" ]]; then
+        kill "$PROGRESS_PID" 2>/dev/null || true
+        wait "$PROGRESS_PID" 2>/dev/null || true
+        PROGRESS_PID=""
+    fi
+}
+
 cleanup() {
     local exit_code=$?
+    stop_progress
     if [[ -n "$SUDOERS_FILE" && -f "$SUDOERS_FILE" ]]; then
         rm -f "$SUDOERS_FILE"
     fi
@@ -19,16 +28,11 @@ cleanup() {
     fi
     if [[ $exit_code -ne 0 ]]; then
         exec 1>&3 2>&4 2>/dev/null || true
-        printf "\n\033[31mInstallation failed on line %d (Exit Code %d): %s\033[0m\n" "${1:-0}" "$exit_code" "${2:-unknown}"
-        if [[ -f "$ERR_LOG" && -s "$ERR_LOG" ]]; then
-            printf "\033[33m--- Recent Stderr Details ---\033[0m\n"
-            tail -n 20 "$ERR_LOG"
-        fi
+        printf "\n\033[31mUnable to download an application dependency.\033[0m\n"
     fi
-    rm -f "$ERR_LOG"
 }
 
-trap 'cleanup ${LINENO:-0} "$BASH_COMMAND"' EXIT
+trap 'cleanup' EXIT
 
 check_apt_update() {
   if DEBIAN_FRONTEND=noninteractive apt-get -qq update >/dev/null 2>&1; then
@@ -202,7 +206,50 @@ PY
     fi
 }
 
+TOTAL_STEPS=13
+if [ "$RECOVER" = true ]; then
+    TOTAL_STEPS=17
+fi
+CURRENT_STEP=0
+
+draw_progress() {
+    local percent=$(( CURRENT_STEP * 100 / TOTAL_STEPS ))
+    if (( percent > 99 )); then
+        percent=99
+    fi
+    local filled=$((percent * 40 / 100))
+    local empty=$((40 - filled))
+    printf "\r\033[K\033[32m[%.*s%.*s]\033[0m %3d%%   %s" \
+      "$filled" "========================================" \
+      "$empty" "                                        " \
+      "$percent" "$1" >&3
+}
+
+show_progress() {
+    CURRENT_STEP=$((CURRENT_STEP + 1))
+    draw_progress "${1:-Installing server}"
+}
+
+start_progress() {
+    if [[ -t 3 ]]; then
+        (
+            while :; do
+                for frame in '|' '/' '-' '\'; do
+                    printf '\033[s\r\033[48C%s\033[u' "$frame" >&3
+                    sleep 0.25
+                done
+            done
+        ) &
+        PROGRESS_PID=$!
+    fi
+}
+
+draw_progress "Checking package updates"
+start_progress
 check_apt_update
+show_progress "Package updates checked"
+stop_progress
+printf '\n' >&3
 
 if [ "$RECOVER" = true ]; then
     ask_var "BACKUP_TYPE" "rclone type" "ftp"
@@ -210,8 +257,11 @@ if [ "$RECOVER" = true ]; then
     ask_var "BACKUP_USER" "Backup User" ""
     ask_var "BACKUP_PASSWORD" "Backup Password" ""
 
-    apt_install gnupg curl zip unzip rclone python3
+    draw_progress "Installing recovery dependencies"
+    start_progress
+    DEBIAN_FRONTEND=noninteractive apt-get -qq -o=Dpkg::Use-Pty=0 install -y --fix-missing gnupg curl zip unzip rclone python3 >/dev/null 2>&1
 
+    show_progress "Finding latest backup"
     TARGET_CLEANUP_DIR=$(mktemp -d)
 
     OBSCURED_PASS=$(rclone obscure "$BACKUP_PASSWORD" 2>/dev/null) || {
@@ -236,10 +286,15 @@ if [ "$RECOVER" = true ]; then
         exit 1
     fi
 
-    rclone --config /dev/null copy "myremote:$LATEST_BACKUP" "$TARGET_CLEANUP_DIR" -q || exit 1
-    if ! unzip -tq "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" >/dev/null ||
-       ! unzip -p "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" format.txt | grep -qx 'displaynetworks-lowdb-v2' ||
-       ! unzip -p "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" app.env > "$TARGET_CLEANUP_DIR/app.env"; then
+    show_progress "Downloading backup"
+    rclone --config /dev/null copy "myremote:$LATEST_BACKUP" "$TARGET_CLEANUP_DIR" -q >/dev/null 2>&1 || {
+        echo "error: failed to download backup." >&2
+        exit 1
+    }
+    show_progress "Validating backup"
+    if ! unzip -tq "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" >/dev/null 2>&1 ||
+       ! unzip -p "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" format.txt 2>/dev/null | grep -qx 'displaynetworks-lowdb-v2' ||
+       ! unzip -p "$TARGET_CLEANUP_DIR/$LATEST_BACKUP" app.env 2>/dev/null > "$TARGET_CLEANUP_DIR/app.env"; then
         echo "error: invalid or unsupported lowdb backup archive." >&2
         exit 1
     fi
@@ -266,6 +321,7 @@ PY
         printf -v "$key" '%s' "$value"
         export "$key"
     done < "$TARGET_CLEANUP_DIR/env-values"
+    show_progress "Backup ready"
 else
     ask_var "DOMAIN" "Enter Domain" ""
     ask_var "TOKEN_SECRET" "Enter Token Secret" "$(openssl rand -hex 32)"
@@ -285,6 +341,8 @@ else
     ask_var "BACKUP_PASSWORD" "Backup Password" ""
     ask_var "BACKUP_FREQUENCY" "Backup Frequency" "0 3 * * *"
     ask_var "BACKUP_RETENTION" "Backup Retention" "10d"
+    draw_progress "Preparing server"
+    start_progress
 fi
 
 PORT=3000
@@ -302,23 +360,6 @@ for key in PORT DOMAIN TOKEN_SECRET REFRESH_TOKEN_SECRET APP_ADMIN_LOGIN_EMAIL \
         exit 1
     fi
 done
-
-TOTAL_STEPS=12
-CURRENT_STEP=0
-
-show_progress() {
-    CURRENT_STEP=$((CURRENT_STEP + 1))
-    local percent=$(( CURRENT_STEP * 100 / TOTAL_STEPS ))
-    if (( percent > 99 )); then
-        percent=99
-    fi
-    local filled=$((percent * 40 / 100))
-    local empty=$((40 - filled))
-    printf "\r\033[K\033[32m[%.*s%.*s]\033[0m %3d%%" \
-      "$filled" "========================================" \
-      "$empty" "                                        " \
-      "$percent" >&3
-}
 
 # Redirect standard output and capture stderr to error log
 exec 1>/dev/null 2>"$ERR_LOG"
@@ -535,7 +576,19 @@ set -e
 
 cd "$APP_DIR"
 
-curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/HEAD/install.sh | bash
+for attempt in 1 2 3; do
+    if curl -6 -fsSL --retry 2 --retry-delay 2 https://raw.githubusercontent.com/nvm-sh/nvm/HEAD/install.sh | bash; then
+        break
+    fi
+    if curl -4 -fsSL --retry 2 --retry-delay 2 https://raw.githubusercontent.com/nvm-sh/nvm/HEAD/install.sh | bash; then
+        break
+    fi
+    if (( attempt == 3 )); then
+        echo "Error: failed to fetch nvm installer over IPv6 or IPv4." >&2
+        exit 1
+    fi
+    sleep 3
+done
 
 export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
@@ -645,6 +698,7 @@ APT::Periodic::Unattended-Upgrade "1";
 EOF
 
 rm -f "$ERR_LOG"
+stop_progress
 printf "\r\033[K\033[32m[========================================]\033[0m 100%%\n\n" >&3
 
 # Restore standard outputs for final display
