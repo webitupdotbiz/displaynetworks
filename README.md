@@ -25,6 +25,11 @@
    - Enter the URL to your hosted content, **or**
    - Paste a list of MP4 video URLs
 
+   The player skips videos that fail or stall and periodically retries them,
+   including after connectivity returns. Videos are not explicitly cached for
+   offline playback; availability depends on the browser and the video host's
+   caching settings.
+
    The administrator can create channels and rules directly without a second
    account. The menu also provides **Users** for inviting members to the
    administrator's group and **Group Admins** for inviting administrators of
@@ -32,7 +37,8 @@
 
 4. **Deploy your screen(s)**  
    Use the provided `setup-display.sh` to set up displays running Debian, LightDM + Chromium in kiosk mode.  
-   Point it to your channel URL.
+   Point it to your channel URL. The script downloads its recovery files from
+   the GitHub release, so it is the only file you need to copy to a new display.
 
 5. **You're live**  
    Once setup is complete, your screen(s) will display the channel content immediately.

@@ -44,17 +44,21 @@ iframe.active {
 let currentLocation = "";
 let nextFrame = "iframe-two";
 let expectedFrame = null;
-let init = true;
 let channelName = "";
 let socket = null;
 let reconnectTimer = null;
 let reconnectDelayMs = 1000;
+let refreshOnUpdate = false;
+let hasConnected = false;
+let frameAttempt = 0;
 
 const MAX_RECONNECT_DELAY_MS = 30000;
 const FRAME_LOAD_TIMEOUT_MS = 10000;
 
 function clearFrame(id) {
-    document.getElementById(id).src = "/_view/clear.html";
+    const frame = document.getElementById(id);
+    if (frame.classList.contains("active") || id === expectedFrame) return;
+    frame.src = "/_view/clear.html";
 }
 
 function crossFade(showFrameId) {
@@ -78,12 +82,6 @@ function iframeLoadHandler(event, frameId) {
     if (!src) return;
     if (src === window.location.origin + "/_view/clear.html") return;
 
-    // ignore initial load
-    if (init) {
-        init = false;
-        return;
-    }
-
     // react if expected
     if (frameId !== expectedFrame) {
         return;
@@ -97,27 +95,31 @@ function getNextFrameName(current) {
     return current === "iframe-one" ? "iframe-two" : "iframe-one";
 }
 
-function applyChannelUpdate(data) {
+function applyChannelUpdate(data, force = false) {
     if (!data || typeof data.value !== "string") {
         return;
     }
 
-    if (currentLocation === data.value) {
+    if (!force && currentLocation === data.value) {
         return;
     }
 
     currentLocation = data.value;
 
+    if (expectedFrame !== null) nextFrame = expectedFrame;
     const frame = document.getElementById(nextFrame);
 
     expectedFrame = nextFrame;
+    const attempt = ++frameAttempt;
 
     frame.src = data.value;
 
     setTimeout(() => {
-        if (expectedFrame === frame.id) {
-            console.warn("iframe load timeout, skipping:", frame.id);
+        if (expectedFrame === frame.id && attempt === frameAttempt) {
+            console.warn("iframe load timeout, retrying:", frame.id);
             expectedFrame = null;
+            nextFrame = frame.id;
+            applyChannelUpdate(data, true);
         }
     }, FRAME_LOAD_TIMEOUT_MS);
 
@@ -168,6 +170,8 @@ function connectSocket() {
     socket = ws;
 
     ws.addEventListener("open", () => {
+        refreshOnUpdate = hasConnected;
+        hasConnected = true;
         const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
         ws.send(JSON.stringify({
             type: "display-handshake",
@@ -181,7 +185,8 @@ function connectSocket() {
         try {
             const payload = JSON.parse(event.data);
             if (payload && payload.type === "channel-update") {
-                applyChannelUpdate(payload);
+                applyChannelUpdate(payload, refreshOnUpdate);
+                refreshOnUpdate = false;
             }
         } catch (err) {
             console.error("WebSocket parse error:", err);

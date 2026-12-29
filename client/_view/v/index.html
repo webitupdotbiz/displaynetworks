@@ -36,30 +36,6 @@
       pointer-events: none;
     }
 
-    #ui-layer {
-      position: absolute; top: 0; left: 0;
-      width: 100%; height: 100%;
-      z-index: 10; display: none;
-      pointer-events: none;
-    }
-
-    #big-play {
-      position: absolute; top: 50%; left: 50%;
-      transform: translate(-50%, -50%);
-      width: 100px; height: 100px;
-      background: rgba(255, 255, 255, 0.15);
-      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
-      border: 1px solid rgba(255, 255, 255, 0.3);
-      border-radius: 50%; display: flex;
-      justify-content: center; align-items: center;
-    }
-
-    .triangle {
-      width: 0; height: 0;
-      border-top: 15px solid transparent; border-bottom: 15px solid transparent;
-      border-left: 25px solid white; margin-left: 8px;
-    }
-
     #status-indicator {
       position: absolute;
       top: 50%; left: 50%;
@@ -89,16 +65,12 @@
         <svg id="status-svg" class="status-icon" viewBox="0 0 24 24"></svg>
     </div>
 
-    <div id="ui-layer">
-      <div id="big-play"><div class="triangle"></div></div>
-    </div>
   </div>
 
   <script>
     const fg = document.getElementById("fgVideo");
     const bg = document.getElementById("bgVideo");
     const container = document.getElementById("mainContainer");
-    const uiLayer = document.getElementById("ui-layer");
     const statusDiv = document.getElementById("status-indicator");
     const statusSvg = document.getElementById("status-svg");
 
@@ -106,7 +78,13 @@
     let ii = 0;
     let muted = false;
     let statusTimeout = null;
-    let fallbackTimeout = null;
+    let playbackTimeout = null;
+    let retryTimeout = null;
+    let attempt = 0;
+    let activeAttempt = false;
+    let failedVideos = 0;
+    const PLAYBACK_TIMEOUT_MS = 8000;
+    const RETRY_DELAY_MS = 8000;
 
     const icons = {
       on:  '<path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/>',
@@ -144,46 +122,73 @@
       }
     }
 
-    async function videoPlay(num) {
-      if (!videoSource || videoSource.length === 0) return;
-      if (fallbackTimeout) clearTimeout(fallbackTimeout);
+    function watchPlayback() {
+      if (playbackTimeout !== null) return;
+      const currentAttempt = attempt;
+      playbackTimeout = setTimeout(() => {
+        playbackTimeout = null;
+        failVideo(currentAttempt, "playback timed out");
+      }, PLAYBACK_TIMEOUT_MS);
+    }
 
+    function failVideo(currentAttempt, reason) {
+      if (!activeAttempt || currentAttempt !== attempt) return;
+      console.warn("Skipping video:", videoSource[ii], reason);
+      activeAttempt = false;
+      clearTimeout(playbackTimeout);
+      playbackTimeout = null;
+      fg.pause();
+      bg.pause();
+      failedVideos++;
+      const nextIndex = (ii + 1) % videoSource.length;
+      const delay = failedVideos >= videoSource.length ? RETRY_DELAY_MS : 0;
+      retryTimeout = setTimeout(() => {
+        retryTimeout = null;
+        if (delay) failedVideos = 0;
+        videoPlay(nextIndex);
+      }, delay);
+    }
+
+    async function videoPlay(num) {
+      if (videoSource.length === 0) return;
+      clearTimeout(retryTimeout);
+      clearTimeout(playbackTimeout);
+      playbackTimeout = null;
+      retryTimeout = null;
       ii = num;
+      const currentAttempt = ++attempt;
+      activeAttempt = true;
+      watchPlayback();
       fg.src = videoSource[num];
       bg.src = videoSource[num];
-
       fg.muted = muted;
 
       try {
         await fg.play();
-        uiLayer.style.display = 'none';
-        bg.play().catch(() => {});
-      } catch (e) {
+      } catch (err) {
+        if (!activeAttempt || currentAttempt !== attempt) return;
+        if (err.name !== 'NotAllowedError' || muted) {
+          failVideo(currentAttempt, err);
+          return;
+        }
         fg.muted = true;
         muted = true;
         try {
           await fg.play();
-          uiLayer.style.display = 'none';
-          bg.play().catch(() => {});
-        } catch (err) {
-          // Deadlock recovery timeout
-          uiLayer.style.display = 'block';
-          fallbackTimeout = setTimeout(() => {
-            if (fg.paused && uiLayer.style.display === 'block') {
-              ii = (ii + 1) % videoSource.length;
-              videoPlay(ii);
-            }
-          }, 8000);
+        } catch (retryError) {
+          failVideo(currentAttempt, retryError);
+          return;
         }
+      }
+      if (activeAttempt && currentAttempt === attempt) {
+        bg.play().catch(err => console.warn("Background video playback failed:", err));
       }
     }
 
     container.addEventListener('click', () => {
-      uiLayer.style.display = 'none';
-        muted = !muted;
-        fg.muted = muted;
-        flashStatus(fg.muted ? 'off' : 'on');
-
+      muted = !muted;
+      fg.muted = muted;
+      flashStatus(fg.muted ? 'off' : 'on');
     });
 
     const params = getUrlParameters(window.location.search.substr(1));
@@ -192,9 +197,28 @@
     }
 
     fg.addEventListener('ended', () => {
-      if (videoSource.length > 0) {
+      if (activeAttempt && videoSource.length > 0) {
         const nextIndex = (ii + 1) % videoSource.length;
         videoPlay(nextIndex);
+      }
+    });
+
+    fg.addEventListener('playing', () => {
+      if (!activeAttempt) return;
+      clearTimeout(playbackTimeout);
+      playbackTimeout = null;
+      failedVideos = 0;
+    });
+    fg.addEventListener('waiting', () => {
+      if (activeAttempt) watchPlayback();
+    });
+    fg.addEventListener('error', () => failVideo(attempt, fg.error || "media error"));
+    window.addEventListener('online', () => {
+      if (!activeAttempt && retryTimeout !== null) {
+        clearTimeout(retryTimeout);
+        retryTimeout = null;
+        failedVideos = 0;
+        videoPlay((ii + 1) % videoSource.length);
       }
     });
 

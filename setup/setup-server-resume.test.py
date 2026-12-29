@@ -60,7 +60,7 @@ class SetupResumeIntegrationTests(unittest.TestCase):
             }.items():
                 archive.writestr(name, content)
 
-        source = Path(__file__).with_name("setup-server.sh").read_text()
+        source = Path(__file__).with_name("setup-server2.sh").read_text()
         source = source.replace("APP_DIR=/var/www/displaynetworks", f"APP_DIR={shlex.quote(str(self.app))}", 1)
         source = source.replace("STATE_DIR=/var/lib/displaynetworks-setup", f"STATE_DIR={shlex.quote(str(self.state))}", 1)
         for path in ("/etc", "/var/www/html", "/var/lib/apt/lists", "/var/log", "/var/run", "/usr/local/bin"):

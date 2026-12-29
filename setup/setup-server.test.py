@@ -20,7 +20,7 @@ class SetupProgressTests(unittest.TestCase):
         self.bin = self.directory / "bin"
         self.bin.mkdir()
 
-        source = Path(__file__).with_name("setup-server.sh").read_text()
+        source = Path(__file__).with_name("setup-server2.sh").read_text()
         source = source.replace(
             "APP_DIR=/var/www/displaynetworks",
             f"APP_DIR={shlex.quote(str(self.directory / 'app'))}",
@@ -30,7 +30,7 @@ class SetupProgressTests(unittest.TestCase):
             f"STATE_DIR={shlex.quote(str(self.directory / 'state'))}",
             1,
         )
-        self.script = self.directory / "setup-server.sh"
+        self.script = self.directory / "setup-server2.sh"
         self.script.write_text(source)
         self.mock("id", 'echo 0')
         self.mock("apt-get", '[[ "$*" != *update* ]] || sleep 1')
@@ -272,7 +272,7 @@ class DatabaseResumeTests(unittest.TestCase):
         self.bin = self.directory / "bin"
         for directory in (self.app, self.state, self.bin):
             directory.mkdir()
-        source = Path(__file__).with_name("setup-server.sh").read_text()
+        source = Path(__file__).with_name("setup-server2.sh").read_text()
         block = source.split('STAGE="database initialization"', 1)[1]
         block = block.split('STAGE="application service"', 1)[0]
         self.script = self.directory / "database.sh"
