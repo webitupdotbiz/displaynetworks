@@ -138,7 +138,6 @@ update_sources() {
     [[ ! -L "$file" ]] || { echo "Refusing symlinked APT source: $file" >&2; return 1; }
     [[ -f "$file" ]] || return 0
     TEMP_FILE=$(mktemp "${file}.setup.XXXXXXXX")
-    cp -p -- "$file" "$TEMP_FILE"
     awk -v kind="$kind" '
         {
             line = $0
@@ -194,6 +193,10 @@ install_managed() {
         TEMP_FILE=""
     fi
     chmod "$mode" "$target"
+}
+
+is_raspberry_pi() {
+    [[ -r /proc/device-tree/model ]] && grep -qi 'raspberry pi' /proc/device-tree/model
 }
 
 if [[ $(id -u) != 0 ]]; then
@@ -334,13 +337,24 @@ STAGE="package sources and updates"
 update_sources /etc/apt/sources.list.d/debian.sources sources
 update_sources /etc/apt/sources.list deb
 check_apt_update
-apt_install pciutils
+ARCHITECTURE=$(dpkg --print-architecture)
+IS_RPI=false
+if is_raspberry_pi; then
+    IS_RPI=true
+    APT_FLAGS+=(--no-install-recommends)
+fi
+if [[ "$ARCHITECTURE" == amd64 || "$ARCHITECTURE" == i386 ]]; then
+    apt_install pciutils
+fi
 show_progress "Package updates checked"
 
 STAGE="hardware detection"
-ARCHITECTURE=$(dpkg --print-architecture)
-PCI_DEVICES=$(lspci -nn)
-PKGS=(xorg lightdm ca-certificates apt-listchanges unclutter firmware-linux-free firmware-misc-nonfree)
+PKGS=(xserver-xorg-core xserver-xorg-input-libinput x11-xserver-utils lightdm ca-certificates apt-listchanges unclutter)
+if [[ "$IS_RPI" == false ]]; then
+    PKGS+=(xorg firmware-linux-free firmware-misc-nonfree)
+else
+    PKGS+=(alsa-utils)
+fi
 if [[ "$ARCHITECTURE" == armhf ]]; then
     PKGS+=(chromium-browser)
     BROWSER=/usr/bin/chromium-browser
@@ -355,18 +369,21 @@ if grep -qx 'pipewire-pulse installed' <<< "$installed_packages"; then
     if ! grep -Eq '^(wireplumber|pipewire-media-session|pipewire-media-session-pulseaudio) installed$' <<< "$installed_packages"; then
         PKGS+=(wireplumber)
     fi
-else
+elif [[ "$IS_RPI" == false ]]; then
     PKGS+=(pulseaudio)
 fi
-if grep -Eiq '(^|[^[:alnum:]])(AMD|ATI|Radeon)([^[:alnum:]]|$)' <<< "$PCI_DEVICES"; then
-    PKGS+=(firmware-amd-graphics xserver-xorg-video-ati xserver-xorg-video-radeon
-        xserver-xorg-video-amdgpu libgl1-mesa-dri)
-fi
-if grep -Eiq 'Intel' <<< "$PCI_DEVICES"; then
-    PKGS+=(firmware-intel-misc intel-media-va-driver xserver-xorg-video-intel libgl1-mesa-dri)
-fi
-if grep -Eiq 'NVIDIA|Nouveau' <<< "$PCI_DEVICES"; then
-    PKGS+=(xserver-xorg-video-nouveau)
+if [[ "$ARCHITECTURE" == amd64 || "$ARCHITECTURE" == i386 ]]; then
+    PCI_DEVICES=$(lspci -nn)
+    if grep -Eiq '(^|[^[:alnum:]])(AMD|ATI|Radeon)([^[:alnum:]]|$)' <<< "$PCI_DEVICES"; then
+        PKGS+=(firmware-amd-graphics xserver-xorg-video-ati xserver-xorg-video-radeon
+            xserver-xorg-video-amdgpu libgl1-mesa-dri)
+    fi
+    if grep -Eiq 'Intel' <<< "$PCI_DEVICES"; then
+        PKGS+=(firmware-intel-misc intel-media-va-driver xserver-xorg-video-intel libgl1-mesa-dri)
+    fi
+    if grep -Eiq 'NVIDIA|Nouveau' <<< "$PCI_DEVICES"; then
+        PKGS+=(xserver-xorg-video-nouveau)
+    fi
 fi
 show_progress "Hardware detected"
 
@@ -383,7 +400,9 @@ for pkg in "${PKGS[@]}"; do
 done
 
 STAGE="graphical system"
-update-initramfs -u
+if [[ "$IS_RPI" == false ]]; then
+    update-initramfs -u
+fi
 systemctl set-default graphical.target
 systemctl enable lightdm
 show_progress "Graphical system configured"
@@ -394,14 +413,14 @@ dpkg-reconfigure --frontend noninteractive unattended-upgrades
 show_progress "Automatic updates configured"
 
 STAGE="display session"
-for directory in /etc/lightdm/lightdm.conf.d /usr/share/xsessions /usr/local/bin "$DNWHOME"; do
+for directory in /etc/lightdm/lightdm.conf.d /etc/X11/xorg.conf.d /usr/share/xsessions /usr/local/bin "$DNWHOME"; do
     if [[ -L "$directory" ]]; then
         echo "Error: refusing symlinked setup directory: $directory" >&2
         exit 1
     fi
 done
-(umask 022; mkdir -p /etc/lightdm/lightdm.conf.d /usr/share/xsessions /usr/local/bin "$DNWHOME")
-for directory in /etc/lightdm/lightdm.conf.d /usr/share/xsessions /usr/local/bin "$DNWHOME"; do
+(umask 022; mkdir -p /etc/lightdm/lightdm.conf.d /etc/X11/xorg.conf.d /usr/share/xsessions /usr/local/bin "$DNWHOME")
+for directory in /etc/lightdm/lightdm.conf.d /etc/X11/xorg.conf.d /usr/share/xsessions /usr/local/bin "$DNWHOME"; do
     directory_mode=$(stat -c '%a' "$directory")
     if [[ $(stat -c '%u' "$directory") != "$EUID" ]] ||
        (( (8#$directory_mode & 0022) != 0 || (8#$directory_mode & 0111) != 0111 )); then
@@ -409,13 +428,30 @@ for directory in /etc/lightdm/lightdm.conf.d /usr/share/xsessions /usr/local/bin
         exit 1
     fi
 done
-cat > "$STATE_DIR/lightdm.candidate" <<EOF
+if [[ "$IS_RPI" == true ]]; then
+    cat > "$STATE_DIR/lightdm.candidate" <<EOF
+[Seat:*]
+autologin-user=$APP_USER
+user-session=displaynetworks-kiosk
+EOF
+    cat > "$STATE_DIR/xorg-modesetting.candidate" <<'EOF'
+Section "OutputClass"
+    Identifier "vc4"
+    MatchDriver "vc4"
+    Driver "modesetting"
+    Option "PrimaryGPU" "true"
+EndSection
+EOF
+    install_managed xorg-modesetting /etc/X11/xorg.conf.d/99-modesetting.conf 644
+else
+    cat > "$STATE_DIR/lightdm.candidate" <<EOF
 [Seat:*]
 autologin-user=$APP_USER
 xserver-command=X -s 0 -dpms -nocursor
 user-session=displaynetworks-kiosk
 EOF
-install_managed lightdm /etc/lightdm/lightdm.conf.d/50-kiosk.conf 644
+fi
+install_managed lightdm /etc/lightdm/lightdm.conf.d/90-displaynetworks-kiosk.conf 644
 cat > "$STATE_DIR/session.candidate" <<'EOF'
 [Desktop Entry]
 Name=Display Networks Kiosk
@@ -430,7 +466,6 @@ if [[ -L /etc/network/interfaces ]]; then
 fi
 if [[ -f /etc/network/interfaces ]]; then
     TEMP_FILE=$(mktemp /etc/network/interfaces.setup.XXXXXXXX)
-    cp -p /etc/network/interfaces "$TEMP_FILE"
     sed 's/allow-hotplug/auto/g' /etc/network/interfaces > "$TEMP_FILE"
     mv -f -- "$TEMP_FILE" /etc/network/interfaces
     TEMP_FILE=""
@@ -441,6 +476,10 @@ STAGE="kiosk configuration"
 cat > "$STATE_DIR/kiosk.next" <<'EOF'
 #!/bin/bash
 set -euo pipefail
+
+KIOSK_LOG="${XDG_STATE_HOME:-$HOME/.local/state}/displaynetworks-kiosk.log"
+mkdir -p "$(dirname "$KIOSK_LOG")"
+exec >>"$KIOSK_LOG" 2>&1
 
 CONFIGFILE="/usr/share/displaynetworks/config.properties"
 if [[ "$(id -u)" -eq 0 ]]; then
@@ -472,32 +511,45 @@ rm -rf "$HOME/.config/chromium/Default/Cache"
 
 configure_audio() {
     local attempt sink output last_error=""
+
     for ((attempt = 1; attempt <= 20; attempt++)); do
-        if sink=$(timeout 2s pactl get-default-sink 2>&1); then
+        if command -v pactl >/dev/null 2>&1 && sink=$(timeout 2s pactl get-default-sink 2>&1); then
             if [[ -n "$sink" && "$sink" != auto_null ]]; then
                 if output=$(timeout 2s pactl set-sink-volume "$sink" 75% 2>&1) &&
                    output=$(timeout 2s pactl set-sink-mute "$sink" 0 2>&1); then
                     return 0
                 fi
-                last_error="Could not configure audio output $sink: ${output:-command failed or timed out}"
-            else
-                last_error=""
+                last_error="pactl failed on $sink: ${output:-timed out}"
             fi
-        else
-            last_error="Could not query the audio service: ${sink:-command failed or timed out}"
         fi
         sleep 1
     done
-    if [[ -n "$last_error" ]]; then
-        echo "Warning: $last_error" >&2
-        return 1
+
+    if command -v amixer >/dev/null 2>&1; then
+        local card control
+        for card in 0 1; do
+            for control in PCM Master HDMI; do
+                if amixer -c "$card" sset "$control" 75% unmute >/dev/null 2>&1; then
+                    return 0
+                fi
+            done
+        done
     fi
-    echo "No default audio output found; continuing without audio." >&2
+
+    if [[ -n "$last_error" ]]; then
+        echo "Warning: Could not configure audio output ($last_error); continuing." >&2
+    else
+        echo "No active audio sink found; continuing without audio." >&2
+    fi
+    return 0
 }
 
 configure_audio &
 while true; do
-    until (echo > /dev/tcp/1.1.1.1/53) &>/dev/null; do sleep 1; done
+    if ! (echo > /dev/tcp/1.1.1.1/53) &>/dev/null; then
+        sleep 2
+        continue
+    fi
     CANVAS_RES=$(xrandr | grep -w connected | grep -oE '[0-9]+x[0-9]+' | head -n1 || echo "1920x1080")
     CANVAS_W=${CANVAS_RES%x*}
     CANVAS_H=${CANVAS_RES#*x}
@@ -554,13 +606,21 @@ if [[ $(systemctl get-default) != graphical.target ]] || ! systemctl is-enabled 
     echo "Error: graphical target or LightDM is not enabled." >&2
     exit 1
 fi
-for pkg in pciutils "${PKGS[@]}" unattended-upgrades apt-listchanges apt-config-auto-update; do
+if [[ "$IS_RPI" == true ]]; then
+    for forbidden in xserver-xorg-video-all xserver-xorg-video-fbdev xserver-xorg-video-amdgpu; do
+        if dpkg-query -W -f='${db:Status-Status}' "$forbidden" 2>/dev/null | grep -qx installed; then
+            echo "Error: forbidden Xorg driver installed on Raspberry Pi: $forbidden" >&2
+            exit 1
+        fi
+    done
+fi
+for pkg in "${PKGS[@]}" unattended-upgrades apt-listchanges apt-config-auto-update; do
     [[ $(dpkg-query -W -f='${db:Status-Status}' "$pkg") == installed ]] || {
         echo "Error: package is not installed: $pkg" >&2
         exit 1
     }
 done
-for entry in lightdm:/etc/lightdm/lightdm.conf.d/50-kiosk.conf \
+for entry in lightdm:/etc/lightdm/lightdm.conf.d/90-displaynetworks-kiosk.conf \
     session:/usr/share/xsessions/displaynetworks-kiosk.desktop \
     kiosk:/usr/local/bin/displaynetworks-kiosk.sh \
     "display-config:$DNWHOME/config.properties"; do
@@ -571,6 +631,13 @@ for entry in lightdm:/etc/lightdm/lightdm.conf.d/50-kiosk.conf \
         exit 1
     }
 done
+if [[ "$IS_RPI" == true ]]; then
+    [[ ! -L /etc/X11/xorg.conf.d/99-modesetting.conf ]] &&
+        cmp -s "$STATE_DIR/xorg-modesetting.candidate" /etc/X11/xorg.conf.d/99-modesetting.conf || {
+        echo "Error: verification failed for /etc/X11/xorg.conf.d/99-modesetting.conf" >&2
+        exit 1
+    }
+fi
 current_boot_id=$(<"$BOOT_ID_FILE")
 if [[ -z "$current_boot_id" ]]; then
     echo "Error: unable to determine the current boot ID." >&2
