@@ -4,7 +4,6 @@ set -euo pipefail
 exec 3>&1 4>&2 5<&0
 
 STATE_DIR=/var/lib/displaynetworks-display-setup
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ERR_LOG="$STATE_DIR/error.log"
 DNWHOME=/usr/share/displaynetworks
 BOOT_ID_FILE=/proc/sys/kernel/random/boot_id
@@ -595,8 +594,6 @@ mv -f -- "$STATE_DIR/kiosk.next" "$STATE_DIR/kiosk.candidate"
 install_managed kiosk /usr/local/bin/displaynetworks-kiosk.sh 755
 printf 'url=%s\nrotate=%s\nbrowser=%s\n' "$BROWSER_URL" "$ROTATION" "$BROWSER" > "$STATE_DIR/display-config.candidate"
 install_managed display-config "$DNWHOME/config.properties" 644
-STAGE="display recovery"
-python3 "$SCRIPT_DIR/install-display-recovery.py"
 show_progress "Kiosk configured"
 
 STAGE="verification"
