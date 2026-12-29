@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install or upgrade unattended recovery on a Display Networks kiosk."""
 
+from collections.abc import Iterator
 import contextlib
 import errno
 import fcntl
@@ -11,22 +12,21 @@ import subprocess
 import sys
 import tempfile
 
+SOURCE: Path = Path(__file__).resolve().parent
+STATE: Path = Path("/var/lib/displaynetworks-display-setup")
+KIOSK: Path = Path("/usr/local/bin/displaynetworks-kiosk.sh")
+LIB: Path = Path("/usr/local/lib/displaynetworks")
+APT: Path = Path("/etc/apt/apt.conf.d")
+SYSTEMD: Path = Path("/etc/systemd/system")
 
-SOURCE = Path(__file__).resolve().parent
-STATE = Path("/var/lib/displaynetworks-display-setup")
-KIOSK = Path("/usr/local/bin/displaynetworks-kiosk.sh")
-LIB = Path("/usr/local/lib/displaynetworks")
-APT = Path("/etc/apt/apt.conf.d")
-SYSTEMD = Path("/etc/systemd/system")
-
-SERVICE = b"""[Unit]
+SERVICE: bytes = b"""[Unit]
 Description=Reboot display after updates when its server is reachable
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/lib/displaynetworks/display-reboot.sh
 """
-TIMER = b"""[Unit]
+TIMER: bytes = b"""[Unit]
 Description=Check whether a display update reboot is safe
 
 [Timer]
@@ -37,24 +37,26 @@ OnUnitActiveSec=15min
 [Install]
 WantedBy=timers.target
 """
-APT_POLICY = b'Unattended-Upgrade::Automatic-Reboot "false";\n'
+APT_POLICY: bytes = b'Unattended-Upgrade::Automatic-Reboot "false";\n'
 
 
-def require_root():
+def require_root() -> None:
     if os.geteuid() != 0:
         raise RuntimeError("Run this installer as root")
 
 
-def safe_directory(path):
-    path.mkdir(mode=0o755, parents=True, exist_ok=True)
-    if path.resolve() != path or path.is_symlink():
+def safe_directory(path: Path, mode: int = 0o755) -> None:
+    path.mkdir(mode=mode, parents=True, exist_ok=True)
+    if path.is_symlink() or path.resolve() != path:
         raise RuntimeError(f"Refusing symlinked directory: {path}")
     info = path.stat()
     if info.st_uid != os.geteuid() or info.st_mode & 0o022:
         raise RuntimeError(f"Unsafe directory ownership or permissions: {path}")
+    if (info.st_mode & 0o777) != mode:
+        os.chmod(path, mode)
 
 
-def read_regular(path):
+def read_regular(path: Path) -> bytes:
     if path.is_symlink() or not path.is_file():
         raise RuntimeError(f"Expected a regular file: {path}")
     info = path.stat()
@@ -63,13 +65,13 @@ def read_regular(path):
     return path.read_bytes()
 
 
-def read_source(path):
+def read_source(path: Path) -> bytes:
     if path.is_symlink() or not path.is_file():
         raise RuntimeError(f"Expected a regular source file: {path}")
     return path.read_bytes()
 
 
-def atomic_write(path, data, mode):
+def atomic_write(path: Path, data: bytes, mode: int) -> None:
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as target:
@@ -84,7 +86,7 @@ def atomic_write(path, data, mode):
 
 
 @contextlib.contextmanager
-def setup_lock():
+def setup_lock() -> Iterator[None]:
     path = STATE / "lock"
     if path.is_symlink():
         raise RuntimeError("Refusing symlinked setup lock")
@@ -114,7 +116,7 @@ def setup_lock():
         os.close(fd)
 
 
-def install_managed(name, path, data, mode):
+def install_managed(name: str, path: Path, data: bytes, mode: int) -> None:
     candidate = STATE / f"{name}.candidate"
     intent = STATE / f"{name}.intent"
     if path.exists() or path.is_symlink():
@@ -130,27 +132,28 @@ def install_managed(name, path, data, mode):
     atomic_write(candidate, data, 0o600)
 
 
-def patched_kiosk():
+def patched_kiosk() -> bytes:
     candidate = STATE / "kiosk.candidate"
     original = read_regular(candidate)
     current = read_regular(KIOSK)
-    # Deployed launchers contain one of these two internet waits.
     old_waits = (
-        b'    until (echo > /dev/tcp/1.1.1.1/53) &>/dev/null; do sleep 1; done\n',
-        b'    if ! (echo > /dev/tcp/1.1.1.1/53) &>/dev/null; then\n'
-        b'        sleep 2\n'
-        b'        continue\n'
-        b'    fi\n',
+        b"    until (echo > /dev/tcp/1.1.1.1/53) &>/dev/null; do sleep 1; done\n",
+        b"    if ! (echo > /dev/tcp/1.1.1.1/53) &>/dev/null; then\n"
+        b"        sleep 2\n"
+        b"        continue\n"
+        b"    fi\n",
     )
     old_launch = b'    "$browser" \\\n'
     old_end = b'        --app="$url"\n    sleep 1\n'
     new_launch = b'    if /usr/bin/python3 /usr/local/lib/displaynetworks/kiosk-supervisor.py "$browser" "$url" \\\n'
-    new_end = (b'        --app="$url"; then\n'
-               b'        :\n'
-               b'    else\n'
-               b'        echo "Kiosk browser or supervisor exited; restarting." >&2\n'
-               b'    fi\n'
-               b'    sleep 1\n')
+    new_end = (
+        b'        --app="$url"; then\n'
+        b'        :\n'
+        b'    else\n'
+        b'        echo "Kiosk browser or supervisor exited; restarting." >&2\n'
+        b'    fi\n'
+        b'    sleep 1\n'
+    )
     if new_launch in original:
         updated = original
     else:
@@ -163,7 +166,7 @@ def patched_kiosk():
     return updated
 
 
-def update_kiosk():
+def update_kiosk() -> None:
     candidate = STATE / "kiosk.candidate"
     updated = patched_kiosk()
     subprocess.run(["bash", "-n"], input=updated, check=True)
@@ -171,7 +174,7 @@ def update_kiosk():
     atomic_write(candidate, updated, 0o600)
 
 
-def install():
+def install() -> None:
     require_root()
     if not (STATE / "config").is_file():
         raise RuntimeError("Display Networks kiosk setup must be completed first")
@@ -180,22 +183,32 @@ def install():
         install_locked()
 
 
-def install_locked():
+def install_locked() -> None:
     for path in (KIOSK.parent, LIB, APT, SYSTEMD):
-        safe_directory(path)
+        safe_directory(path, mode=0o755)
     patched_kiosk()
     if not shutil.which("curl"):
         subprocess.run(["apt-get", "install", "-y", "curl"], check=True)
-    install_managed("recovery-supervisor", LIB / "kiosk-supervisor.py",
-                    read_source(SOURCE / "kiosk-supervisor.py"), 0o755)
-    install_managed("recovery-reboot", LIB / "display-reboot.sh",
-                    read_source(SOURCE / "display-reboot.sh"), 0o755)
+    install_managed(
+        "recovery-supervisor",
+        LIB / "kiosk-supervisor.py",
+        read_source(SOURCE / "kiosk-supervisor.py"),
+        0o755,
+    )
+    install_managed(
+        "recovery-reboot",
+        LIB / "display-reboot.sh",
+        read_source(SOURCE / "display-reboot.sh"),
+        0o755,
+    )
     install_managed("recovery-service", SYSTEMD / "displaynetworks-reboot.service", SERVICE, 0o644)
     install_managed("recovery-timer", SYSTEMD / "displaynetworks-reboot.timer", TIMER, 0o644)
     install_managed("recovery-apt", APT / "99zz-displaynetworks-reboot", APT_POLICY, 0o644)
     effective = subprocess.run(
         ["apt-config", "shell", "VALUE", "Unattended-Upgrade::Automatic-Reboot"],
-        check=True, capture_output=True, text=True,
+        check=True,
+        capture_output=True,
+        text=True,
     )
     if effective.stdout.strip() != "VALUE='false'":
         raise RuntimeError("Another APT configuration overrides the guarded reboot policy")
