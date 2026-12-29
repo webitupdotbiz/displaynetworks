@@ -813,7 +813,7 @@ show_progress
 STAGE="application deployment"
 if [[ ! -f "$STATE_DIR/release.done" ]]; then
 if [[ ! -f "$STATE_DIR/release.zip" ]]; then
-    wget -O "$STATE_DIR/release.zip.tmp" https://github.com/webitupdotbiz/displaynetworks/releases/download/v2.0.3rc/displaynetworks.zip
+    wget -O "$STATE_DIR/release.zip.tmp" https://github.com/webitupdotbiz/displaynetworks/releases/download/v2.0.3rd/displaynetworks.zip
     unzip -tq "$STATE_DIR/release.zip.tmp" >/dev/null
     mv -f "$STATE_DIR/release.zip.tmp" "$STATE_DIR/release.zip"
 fi
