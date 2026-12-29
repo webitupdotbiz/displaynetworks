@@ -25,20 +25,9 @@
    - Enter the URL to your hosted content, **or**
    - Paste a list of MP4 video URLs
 
-   The player skips videos that fail or stall and periodically retries them,
-   including after connectivity returns. Videos are not explicitly cached for
-   offline playback; availability depends on the browser and the video host's
-   caching settings.
-
-   The administrator can create channels and rules directly without a second
-   account. The menu also provides **Users** for inviting members to the
-   administrator's group and **Group Admins** for inviting administrators of
-   separate groups. Each group shares its own channels and rules.
-
 4. **Deploy your screen(s)**  
-   Use the provided `setup-display.sh` to set up displays running Debian, LightDM + Chromium in kiosk mode.  
-   Point it to your channel URL. The script downloads its recovery files from
-   the GitHub release, so it is the only file you need to copy to a new display.
+   Use the provided `setup-display.sh` to set up displays running Debian or Raspberry Pi OS: LightDM + Chromium in kiosk mode.  
+   Point it to your channel URL. 
 
 5. **You're live**  
    Once setup is complete, your screen(s) will display the channel content immediately.
@@ -102,25 +91,8 @@ lowdb 8 requires Node.js 26 or newer. `LOWDB_PATH` defaults to
 hashes and other sensitive user information. Keep it private and use only one
 server process per file.
 
-The server installer creates the first administrator using the prompted email
-and password. Setup values cannot contain double quotes, newlines, or literal
-`\n` or `\r` sequences. Run `bash /usr/local/bin/dnbackup` to upload a lowdb
-snapshot and configuration, and `bash /usr/local/bin/dnrestore` to restore a
-new-format snapshot while retaining the previous database file.
-Backups contain sensitive data and must be kept private.  The installer's `restore` and `recover` modes restore before
-starting the server; `recover` also restores configuration from the backup.
-
-If server setup fails, correct the reported problem and rerun the same command,
-including the original `restore` or `recover` argument if used. Setup resumes
-using the saved configuration and selected backup, and refuses to replace an
-unrecognized database or installation. A completed installation cannot be
-rerun as a new installation. When APT reports a corrupt cached package index,
-setup removes the reported index and retries the update.
-
-Setup state and the error log are kept in `/var/lib/displaynetworks-setup`.
-APT output and retry details are written to the error log.
-This directory contains credentials and may contain a backup; keep it private
-and do not remove it while resuming. 
+The server setup creates the first administrator using the prompted email
+and password. 
 
 ```bash
 npm run dev
