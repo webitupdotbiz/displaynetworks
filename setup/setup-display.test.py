@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import errno
 import fcntl
+import io
 import os
 from pathlib import Path
 import pty
@@ -8,6 +9,7 @@ import re
 import select
 import shlex
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -43,7 +45,7 @@ class DisplaySetupTests(unittest.TestCase):
         self.boot = self.root / "boot-id"
         self.boot.write_text("boot-one\n")
 
-        source = Path(__file__).with_name("setup-display.sh").read_text()
+        source = Path(__file__).with_name("setup-display2.sh").read_text()
         source = source.replace(
             "STATE_DIR=/var/lib/displaynetworks-display-setup",
             f"STATE_DIR={shlex.quote(str(self.state))}", 1,
@@ -54,8 +56,10 @@ class DisplaySetupTests(unittest.TestCase):
         )
         for path in ("/var/lib/apt/lists", "/etc", "/usr"):
             source = source.replace(path, str(self.root / path.lstrip("/")))
-        self.script = self.root / "setup-display.sh"
+        self.script = self.root / "setup-display2.sh"
         self.script.write_text(source)
+        self.release = self.root / "release.tar.gz"
+        self.make_release()
 
         self.mock("id", """
 if [[ "$1" == -u && $# == 1 ]]; then echo 0
@@ -123,6 +127,15 @@ if [[ "${FAIL_AFTER_CONFIG_MOVE:-}" == 1 &&
 fi
 """)
         self.mock("sleep", "/bin/sleep 0.02")
+        self.mock("curl", """
+echo "$*" >> "$TEST_ROOT/curl-calls"
+while [[ "$1" != -o ]]; do shift; done
+if [[ "${FAIL_DOWNLOAD:-}" == 1 ]]; then
+    echo partial > "$2"
+    exit 22
+fi
+cp "$TEST_ROOT/release.tar.gz" "$2"
+""")
         for name in ("update-initramfs", "dpkg-reconfigure"):
             self.mock(name, "exit 0")
         self.env = {
@@ -137,6 +150,41 @@ fi
         for key in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
                     "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "PIPEWIRE_REMOTE"):
             self.env.pop(key, None)
+
+    def make_release(self, names=("display-reboot.sh", "install-display-recovery.py", "kiosk-supervisor.py"),
+                     contents={}):
+        with tarfile.open(self.release, "w:gz") as archive:
+            for name in names:
+                data = contents.get(name, b"print('recovery installer called')\n")
+                item = tarfile.TarInfo(f"setup/{name}")
+                item.size = len(data)
+                archive.addfile(item, io.BytesIO(data))
+
+    def test_retries_failed_or_invalid_release_download(self):
+        archive = self.state / "recovery.tar.gz"
+        self.assertNotEqual(self.run_setup(FAIL_DOWNLOAD="1").returncode, 0)
+        self.assertFalse(archive.exists())
+        self.make_release(("install-display-recovery.py",))
+        self.assertNotEqual(self.run_setup().returncode, 0)
+        self.assertFalse(archive.exists())
+        self.release.write_text("not an archive")
+        self.assertNotEqual(self.run_setup().returncode, 0)
+        self.assertFalse(archive.exists())
+        self.make_release()
+        self.assert_success(self.run_setup())
+        self.assertEqual(archive.read_bytes(), self.release.read_bytes())
+        self.assertIn("recovery installer called", (self.state / "error.log").read_text())
+
+    def test_reuses_verified_release_and_rejects_changes(self):
+        self.assertNotEqual(self.run_setup(FAIL_VERIFY="1").returncode, 0)
+        self.assert_success(self.run_setup(FAIL_DOWNLOAD="1"))
+        self.assertEqual(len((self.root / "curl-calls").read_text().splitlines()), 1)
+        (self.state / "complete").unlink()
+        self.make_release()
+        archive = self.state / "recovery.tar.gz"
+        archive.write_bytes(archive.read_bytes() + b"\0")
+        self.assertNotEqual(self.run_setup().returncode, 0)
+        self.assertIn("archive has changed", (self.state / "error.log").read_text())
 
     def mock(self, name, body):
         path = self.bin / name
@@ -197,6 +245,25 @@ esac
         self.assertEqual((self.state / "config").read_bytes(), saved)
         self.assertTrue((self.state / "complete").exists())
         self.assertIn("100%", second.stdout)
+
+    def test_setup_installs_recovery_with_the_existing_setup_lock(self):
+        helper = Path(__file__).with_name("install-display-recovery.py").read_text()
+        helper = helper.replace(
+            "/var/lib/displaynetworks-display-setup", str(self.state),
+        ).replace("if os.geteuid() != 0:", "if False:")
+        for path in ("/etc", "/usr"):
+            helper = helper.replace(path, str(self.root / path.lstrip("/")))
+        contents = {name: Path(__file__).with_name(name).read_bytes()
+                    for name in ("kiosk-supervisor.py", "display-reboot.sh")}
+        contents["install-display-recovery.py"] = helper.encode()
+        self.make_release(contents=contents)
+        self.mock("apt-config", 'echo "VALUE=\'false\'"')
+        result = self.run_setup()
+        self.assert_success(result)
+        kiosk = (self.root / "usr/local/bin/displaynetworks-kiosk.sh").read_text()
+        self.assertIn("kiosk-supervisor.py", kiosk)
+        self.assertNotIn("/dev/tcp/1.1.1.1/53", kiosk)
+        self.assertTrue((self.root / "etc/systemd/system/displaynetworks-reboot.timer").is_file())
 
     def test_failure_after_file_rename_resumes_without_overwriting(self):
         first = self.run_setup(FAIL_AFTER_KIOSK_MOVE="1")
@@ -342,7 +409,7 @@ esac
         installed = re.findall(r"(\d+)%[ \t]+Installed ([^\r\n]+)", result.stdout)
         packages = [
             "xorg", "lightdm", "ca-certificates", "apt-listchanges", "unclutter",
-            "firmware-linux-free", "firmware-misc-nonfree", "chromium",
+            "firmware-linux-free", "firmware-misc-nonfree", "python3", "curl", "chromium",
             "pulseaudio-utils", "pulseaudio",
             "firmware-intel-misc", "intel-media-va-driver", "xserver-xorg-video-intel",
             "libgl1-mesa-dri",
@@ -369,7 +436,7 @@ esac
         self.assert_success(result)
         installed = re.findall(r"(\d+)%[ \t]+Installed ([^\r\n]+)", result.stdout)
         percentages = [int(percent) for percent, _ in installed]
-        self.assertEqual(len(installed), 19)
+        self.assertEqual(len(installed), 21)
         self.assertIn("firmware-amd-graphics", [name for _, name in installed])
         self.assertTrue(all(left < right for left, right in zip(percentages, percentages[1:])))
         self.assertLess(percentages[-1], 100)
