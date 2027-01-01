@@ -415,7 +415,7 @@ start_progress
 STAGE="package updates"
 check_apt_update
 STAGE="setup dependencies"
-apt_install python3 openssl
+apt_install python3 openssl curl
 show_progress "Package updates checked"
 stop_progress
 
@@ -550,7 +550,7 @@ STAGE="system packages"
 mkdir -p "$APP_DIR"
 
 show_progress
-apt_install gnupg curl python3 zip unzip wget rclone
+apt_install gnupg python3 zip unzip wget rclone
 
 show_progress
 STAGE="challenge webroot"
@@ -813,7 +813,7 @@ show_progress
 STAGE="application deployment"
 if [[ ! -f "$STATE_DIR/release.done" ]]; then
 if [[ ! -f "$STATE_DIR/release.zip" ]]; then
-    wget -O "$STATE_DIR/release.zip.tmp" https://github.com/webitupdotbiz/displaynetworks/releases/download/v2.0.2/displaynetworks.zip
+    wget -O "$STATE_DIR/release.zip.tmp" https://github.com/webitupdotbiz/displaynetworks/releases/download/v2.0.3/displaynetworks.zip
     unzip -tq "$STATE_DIR/release.zip.tmp" >/dev/null
     mv -f "$STATE_DIR/release.zip.tmp" "$STATE_DIR/release.zip"
 fi
