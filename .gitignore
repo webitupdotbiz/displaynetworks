@@ -24,6 +24,7 @@
 npm-debug.log
 testem.log
 /typings
+__pycache__/
 
 # e2e
 /e2e/*.js

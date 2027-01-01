@@ -149,6 +149,34 @@
       }, delay);
     }
 
+    const KIOSK_PROXY_ORIGIN = "http://127.0.0.1";
+    const PROXY_BYPASS_ORIGINS = new Set([
+      "http://localhost:4200",
+    ]);
+
+    function checkToProxyRoute(rawUrl) {
+      if (!rawUrl || typeof rawUrl !== "string") {
+        return "";
+      }
+      let target;
+      try {
+        target = new URL(rawUrl, window.location.origin);
+      } catch {
+        return rawUrl;
+      }
+      if (target.origin === KIOSK_PROXY_ORIGIN || PROXY_BYPASS_ORIGINS.has(window.location.origin)) {
+        return target.toString();
+      }
+      if (target.protocol !== "http:" && target.protocol !== "https:") {
+        return rawUrl;
+      }
+      const scheme = target.protocol.slice(0, -1);
+      const host = target.hostname.toLowerCase();
+      const port = target.port ? `:${target.port}` : "";
+      const path = target.pathname || "/";
+      return `${KIOSK_PROXY_ORIGIN}/p/${scheme}/${host}${port}${path}${target.search}`;
+    }
+
     async function videoPlay(num) {
       if (videoSource.length === 0) return;
       clearTimeout(retryTimeout);
@@ -193,7 +221,11 @@
 
     const params = getUrlParameters(window.location.search.substr(1));
     if (params.content) {
-      videoSource = params.content.split(',').map(url => url.trim()).filter(Boolean);
+      videoSource = params.content
+        .split(',')
+        .map(url => url.trim())
+        .filter(Boolean)
+        .map(url => checkToProxyRoute(url));
     }
 
     fg.addEventListener('ended', () => {
