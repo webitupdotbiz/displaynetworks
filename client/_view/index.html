@@ -41,26 +41,168 @@ iframe.active {
 </style>
 
 <script>
+/**
+ * @typedef {{ type: string, value?: string, channel?: string }} ChannelPayload
+ * @typedef {{ value: string, updatedAt: number }} CachedChannelRecord
+ * @typedef {{ host: string, slug: string }} ChannelTarget
+ */
+
 let currentLocation = "";
 let nextFrame = "iframe-two";
 let expectedFrame = null;
 let channelName = "";
 let socket = null;
 let reconnectTimer = null;
+let startupFallbackTimer = null;
 let reconnectDelayMs = 1000;
 let refreshOnUpdate = false;
 let hasConnected = false;
+let hasReceivedChannelUpdate = false;
 let frameAttempt = 0;
 
-const MAX_RECONNECT_DELAY_MS = 30000;
+const MAX_RECONNECT_DELAY_MS = 3000
 const FRAME_LOAD_TIMEOUT_MS = 10000;
+const STARTUP_CACHE_FALLBACK_MS = 2500;
+const KIOSK_PROXY_ORIGIN = "http://127.0.0.1";
+const PROXY_BYPASS_ORIGINS = new Set([
+    "http://localhost:4200",
+]);
+const PROXY_PATH_REGEX = /^\/p\/(https?)\/([^/]+)(\/.*)?$/i;
+const CHANNEL_SLUG_REGEX = /^[A-Za-z0-9-]+$/;
+const STORAGE_PREFIX = "kiosk:channel:";
+const LOADING_VIEW_URL = "/_view/loading.html";
 
+/** @param {string} rawUrl @returns {string} */
+function unwrapProxyUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return "";
+    try {
+        const parsed = new URL(rawUrl, window.location.origin);
+        if (parsed.origin !== KIOSK_PROXY_ORIGIN) {
+            return parsed.toString();
+        }
+        const match = parsed.pathname.match(PROXY_PATH_REGEX);
+        if (!match) return rawUrl;
+        const [, scheme, hostAndPort, rest = "/"] = match;
+        return `${scheme.toLowerCase()}://${hostAndPort.toLowerCase()}${rest}${parsed.search}`;
+    } catch {
+        return rawUrl;
+    }
+}
+
+/** @param {string} rawChannel @returns {ChannelTarget | null} */
+function parseChannelTarget(rawChannel) {
+    if (!rawChannel || typeof rawChannel !== "string") return null;
+
+    const unwrapped = unwrapProxyUrl(rawChannel).trim();
+    if (unwrapped.startsWith("http://") || unwrapped.startsWith("https://")) {
+        try {
+            const parsed = new URL(unwrapped);
+            const slug = parsed.pathname.replace(/^\/+|\/+$/g, "");
+            if (!slug || slug.startsWith("_") || !CHANNEL_SLUG_REGEX.test(slug)) {
+                return null;
+            }
+            return { host: parsed.host, slug };
+        } catch {
+            return null;
+        }
+    }
+
+    if (unwrapped.startsWith("_") || !CHANNEL_SLUG_REGEX.test(unwrapped)) {
+        return null;
+    }
+    return { host: window.location.host, slug: unwrapped };
+}
+
+/** @param {string} rawChannel @returns {string} */
+function resolveChannelKey(rawChannel) {
+    const target = parseChannelTarget(rawChannel);
+    return target ? target.slug : "";
+}
+
+/** @param {string} name @returns {string} */
+function getStorageKey(name) {
+    return `${STORAGE_PREFIX}${encodeURIComponent(resolveChannelKey(name))}`;
+}
+
+/** @param {string} name @param {string} url */
+function saveChannelCache(name, url) {
+    const canonicalUrl = unwrapProxyUrl(url);
+    if (!name || !canonicalUrl || canonicalUrl === LOADING_VIEW_URL) return;
+    /** @type {CachedChannelRecord} */
+    const record = { value: canonicalUrl, updatedAt: Date.now() };
+    try {
+        window.localStorage.setItem(getStorageKey(name), JSON.stringify(record));
+    } catch (err) {
+        console.warn("Local storage write failed:", err);
+    }
+}
+
+/** @param {string} name @returns {ChannelPayload | null} */
+function loadChannelCache(name) {
+    if (!name) return null;
+    try {
+        const raw = window.localStorage.getItem(getStorageKey(name));
+        if (!raw) return null;
+        /** @type {CachedChannelRecord} */
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed.value !== "string" || !parsed.value) {
+            return null;
+        }
+        return { type: "channel-update", value: unwrapProxyUrl(parsed.value) };
+    } catch (err) {
+        console.warn("Local storage read failed:", err);
+        return null;
+    }
+}
+
+function clearStartupFallbackTimer() {
+    if (startupFallbackTimer) {
+        clearTimeout(startupFallbackTimer);
+        startupFallbackTimer = null;
+    }
+}
+
+/** @returns {boolean} */
+function hasVisibleContent() {
+    return Boolean(currentLocation) && currentLocation !== LOADING_VIEW_URL;
+}
+
+/**
+ * @param {string} name
+ * @param {boolean} [onlyIfEmpty=false]
+ * @returns {boolean}
+ */
+function restoreCachedChannel(name, onlyIfEmpty = false) {
+    if (onlyIfEmpty && (hasVisibleContent() || hasReceivedChannelUpdate)) {
+        return false;
+    }
+    const cached = loadChannelCache(name);
+    if (!cached) return false;
+    const forceReload = currentLocation === LOADING_VIEW_URL || currentLocation === "";
+    applyChannelUpdate(cached, forceReload, false, false);
+    return true;
+}
+
+function scheduleStartupFallback() {
+    clearStartupFallbackTimer();
+    if (!channelName) return;
+
+    startupFallbackTimer = setTimeout(() => {
+        startupFallbackTimer = null;
+        if (!hasReceivedChannelUpdate || currentLocation === LOADING_VIEW_URL) {
+            restoreCachedChannel(channelName, true);
+        }
+    }, STARTUP_CACHE_FALLBACK_MS);
+}
+
+/** @param {string} id */
 function clearFrame(id) {
     const frame = document.getElementById(id);
-    if (frame.classList.contains("active") || id === expectedFrame) return;
+    if (!frame || frame.classList.contains("active") || id === expectedFrame) return;
     frame.src = "/_view/clear.html";
 }
 
+/** @param {"iframe-one" | "iframe-two"} showFrameId */
 function crossFade(showFrameId) {
     const frameOne = document.getElementById("iframe-one");
     const frameTwo = document.getElementById("iframe-two");
@@ -76,50 +218,81 @@ function crossFade(showFrameId) {
     }
 }
 
+/** @param {Event} event @param {"iframe-one" | "iframe-two"} frameId */
 function iframeLoadHandler(event, frameId) {
-    const src = event.target.src;
-
-    if (!src) return;
-    if (src === window.location.origin + "/_view/clear.html") return;
-
-    // react if expected
-    if (frameId !== expectedFrame) {
-        return;
-    }
+    const target = /** @type {HTMLIFrameElement | null} */ (event.target);
+    if (!target || !target.src) return;
+    if (target.src === `${window.location.origin}/_view/clear.html`) return;
+    if (frameId !== expectedFrame) return;
 
     crossFade(frameId);
     expectedFrame = null;
 }
 
+/** @param {"iframe-one" | "iframe-two"} current @returns {"iframe-one" | "iframe-two"} */
 function getNextFrameName(current) {
     return current === "iframe-one" ? "iframe-two" : "iframe-one";
 }
 
-function applyChannelUpdate(data, force = false) {
-    if (!data || typeof data.value !== "string") {
-        return;
-    }
+/** @param {string} rawUrl @returns {string} */
+function checkToProxyRoute(rawUrl) {
+console.log("checkToProxyRoute: window.location: ", window.location)
+  if (!rawUrl || typeof rawUrl !== "string") {
+    return "";
+  }
+  let target;
+  try {
+    target = new URL(rawUrl, window.location.origin);
+  } catch {
+    return rawUrl;
+  }
+  if (target.origin === KIOSK_PROXY_ORIGIN || PROXY_BYPASS_ORIGINS.has(window.location.origin)) {
+    return target.toString();
+  }
+  if (target.protocol !== "http:" && target.protocol !== "https:") {
+    return rawUrl;
+  }
+  const scheme = target.protocol.slice(0, -1);
+  const host = target.hostname.toLowerCase();
+  const port = target.port ? `:${target.port}` : "";
+  const path = target.pathname || "/";
+  return `${KIOSK_PROXY_ORIGIN}/p/${scheme}/${host}${port}${path}${target.search}`;
+}
 
-    if (!force && currentLocation === data.value) {
-        return;
-    }
+/**
+ * @param {ChannelPayload} data
+ * @param {boolean} [force=false]
+ * @param {boolean} [persist=true]
+ * @param {boolean} [fromServer=true]
+ */
+function applyChannelUpdate(data, force = false, persist = true, fromServer = true) {
+    const canonicalUrl = data && typeof data.value === "string" ? unwrapProxyUrl(data.value) : "";
+    if (!canonicalUrl) return;
+    if (!force && currentLocation === canonicalUrl) return;
 
-    currentLocation = data.value;
+    currentLocation = canonicalUrl;
+    if (fromServer) {
+        hasReceivedChannelUpdate = true;
+        clearStartupFallbackTimer();
+    }
+    if (persist && channelName) {
+        saveChannelCache(channelName, canonicalUrl);
+    }
 
     if (expectedFrame !== null) nextFrame = expectedFrame;
-    const frame = document.getElementById(nextFrame);
+    const frame = /** @type {HTMLIFrameElement | null} */ (document.getElementById(nextFrame));
+    if (!frame) return;
 
     expectedFrame = nextFrame;
     const attempt = ++frameAttempt;
-
-    frame.src = data.value;
+    frame.src = checkToProxyRoute(canonicalUrl);
 
     setTimeout(() => {
         if (expectedFrame === frame.id && attempt === frameAttempt) {
             console.warn("iframe load timeout, retrying:", frame.id);
             expectedFrame = null;
-            nextFrame = frame.id;
-            applyChannelUpdate(data, true);
+            nextFrame = /** @type {"iframe-one" | "iframe-two"} */ (frame.id);
+            applyChannelUpdate({ type: "channel-update", value: canonicalUrl }, true, false, false);
         }
     }, FRAME_LOAD_TIMEOUT_MS);
 
@@ -133,6 +306,7 @@ function clearReconnectTimer() {
     }
 }
 
+/** @returns {number} */
 function getNextReconnectDelay() {
     const jitter = Math.floor(Math.random() * 500);
     const delay = Math.min(reconnectDelayMs + jitter, MAX_RECONNECT_DELAY_MS);
@@ -141,10 +315,7 @@ function getNextReconnectDelay() {
 }
 
 function scheduleReconnect() {
-    if (reconnectTimer) {
-        return;
-    }
-
+    if (reconnectTimer) return;
     const delay = getNextReconnectDelay();
     reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
@@ -152,48 +323,60 @@ function scheduleReconnect() {
     }, delay);
 }
 
+/** @param {string} name @returns {string} */
 function buildSocketUrl(name) {
+    const target = parseChannelTarget(name);
+    if (!target) return "";
     const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-    return `${protocol}://${window.location.host}/_ws/channel/${encodeURIComponent(name)}`;
+    return `${protocol}://${target.host}/_ws/channel/${encodeURIComponent(target.slug)}`;
 }
 
 function connectSocket() {
-    if (!channelName) {
-        return;
-    }
-
+    if (!channelName) return;
+    const socketUrl = buildSocketUrl(channelName);
+    if (!socketUrl) return;
     if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
         return;
     }
 
-    const ws = new WebSocket(buildSocketUrl(channelName));
+    let ws;
+    try {
+        ws = new WebSocket(socketUrl);
+    } catch (err) {
+        console.error("WebSocket construction failed:", err);
+        restoreCachedChannel(channelName, true);
+        scheduleReconnect();
+        return;
+    }
     socket = ws;
 
     ws.addEventListener("open", () => {
         refreshOnUpdate = hasConnected;
         hasConnected = true;
         const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-        ws.send(JSON.stringify({
-            type: "display-handshake",
-            timezone
-        }));
+        ws.send(JSON.stringify({ type: "display-handshake", timezone }));
         reconnectDelayMs = 1000;
         clearReconnectTimer();
     });
 
     ws.addEventListener("message", (event) => {
         try {
+            /** @type {ChannelPayload} */
             const payload = JSON.parse(event.data);
-            if (payload && payload.type === "channel-update") {
-                applyChannelUpdate(payload, refreshOnUpdate);
+            if (payload && payload.type === "channel-update" && typeof payload.value === "string" && payload.value) {
+                applyChannelUpdate(payload, refreshOnUpdate, true, true);
                 refreshOnUpdate = false;
+            } else {
+                restoreCachedChannel(channelName, true);
             }
         } catch (err) {
             console.error("WebSocket parse error:", err);
+            restoreCachedChannel(channelName, true);
         }
     });
 
     ws.addEventListener("error", () => {
+        restoreCachedChannel(channelName, true);
         ws.close();
     });
 
@@ -201,13 +384,15 @@ function connectSocket() {
         if (socket === ws) {
             socket = null;
         }
+        restoreCachedChannel(channelName, true);
         scheduleReconnect();
     });
 }
 
+/** @param {string[]} arr @returns {Record<string, string>} */
 function getUrlParameters(arr) {
     if (!arr || arr.length === 0) return {};
-
+    /** @type {Record<string, string>} */
     const params = {};
     for (let i = 0; i < arr.length; ++i) {
         const p = arr[i].split("=", 2);
@@ -221,20 +406,22 @@ function getUrlParameters(arr) {
 }
 
 function start() {
-    const iframeOne = document.getElementById("iframe-one");
-    const iframeTwo = document.getElementById("iframe-two");
+    const iframeOne = /** @type {HTMLIFrameElement} */ (document.getElementById("iframe-one"));
+    const iframeTwo = /** @type {HTMLIFrameElement} */ (document.getElementById("iframe-two"));
 
     iframeOne.addEventListener("load", (e) => iframeLoadHandler(e, "iframe-one"));
     iframeTwo.addEventListener("load", (e) => iframeLoadHandler(e, "iframe-two"));
 
-    currentLocation = "/_view/loading.html";
-    iframeOne.src = "/_view/loading.html";
+    currentLocation = LOADING_VIEW_URL;
+    iframeOne.src = LOADING_VIEW_URL;
     iframeOne.classList.add("active");
 
-    const params = getUrlParameters(window.location.search.substr(1).split("&"));
-    channelName = params.name || window.location.pathname.split('/').filter(Boolean).pop();
+    const params = getUrlParameters(window.location.search.slice(1).split("&"));
+    const rawChannel = params.channel || params.name || window.location.pathname.split("/").filter(Boolean).pop() || "";
+    channelName = rawChannel.trim();
 
-    if (channelName) {
+    if (resolveChannelKey(channelName)) {
+        scheduleStartupFallback();
         connectSocket();
     }
 }
