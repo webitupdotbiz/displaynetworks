@@ -150,13 +150,13 @@
     }
 
     const KIOSK_PROXY_ORIGIN = "http://127.0.0.1";
-    const PROXY_BYPASS_ORIGINS = new Set([
-      "http://localhost:4200",
-    ]);
 
     function checkToProxyRoute(rawUrl) {
       if (!rawUrl || typeof rawUrl !== "string") {
         return "";
+      }
+      if (window.location.origin !== KIOSK_PROXY_ORIGIN) {
+        return rawUrl;
       }
       let target;
       try {
@@ -164,7 +164,7 @@
       } catch {
         return rawUrl;
       }
-      if (target.origin === KIOSK_PROXY_ORIGIN || PROXY_BYPASS_ORIGINS.has(window.location.origin)) {
+      if (target.origin === KIOSK_PROXY_ORIGIN) {
         return target.toString();
       }
       if (target.protocol !== "http:" && target.protocol !== "https:") {

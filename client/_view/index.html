@@ -64,9 +64,6 @@ const MAX_RECONNECT_DELAY_MS = 3000
 const FRAME_LOAD_TIMEOUT_MS = 10000;
 const STARTUP_CACHE_FALLBACK_MS = 2500;
 const KIOSK_PROXY_ORIGIN = "http://127.0.0.1";
-const PROXY_BYPASS_ORIGINS = new Set([
-    "http://localhost:4200",
-]);
 const PROXY_PATH_REGEX = /^\/p\/(https?)\/([^/]+)(\/.*)?$/i;
 const CHANNEL_SLUG_REGEX = /^[A-Za-z0-9-]+$/;
 const STORAGE_PREFIX = "kiosk:channel:";
@@ -87,6 +84,18 @@ function unwrapProxyUrl(rawUrl) {
     } catch {
         return rawUrl;
     }
+}
+
+/** This page's address on its real server, even when loaded through the proxy. */
+function getPageUrl() {
+    return new URL(unwrapProxyUrl(window.location.origin + window.location.pathname));
+}
+
+/** @param {string} path @returns {string} */
+function viewUrl(path) {
+    return window.location.origin === KIOSK_PROXY_ORIGIN
+        ? checkToProxyRoute(new URL(path, getPageUrl()).href)
+        : path;
 }
 
 /** @param {string} rawChannel @returns {ChannelTarget | null} */
@@ -110,7 +119,7 @@ function parseChannelTarget(rawChannel) {
     if (unwrapped.startsWith("_") || !CHANNEL_SLUG_REGEX.test(unwrapped)) {
         return null;
     }
-    return { host: window.location.host, slug: unwrapped };
+    return { host: getPageUrl().host, slug: unwrapped };
 }
 
 /** @param {string} rawChannel @returns {string} */
@@ -199,7 +208,7 @@ function scheduleStartupFallback() {
 function clearFrame(id) {
     const frame = document.getElementById(id);
     if (!frame || frame.classList.contains("active") || id === expectedFrame) return;
-    frame.src = "/_view/clear.html";
+    frame.src = viewUrl("/_view/clear.html");
 }
 
 /** @param {"iframe-one" | "iframe-two"} showFrameId */
@@ -222,7 +231,8 @@ function crossFade(showFrameId) {
 function iframeLoadHandler(event, frameId) {
     const target = /** @type {HTMLIFrameElement | null} */ (event.target);
     if (!target || !target.src) return;
-    if (target.src === `${window.location.origin}/_view/clear.html`) return;
+    const clearUrl = viewUrl("/_view/clear.html");
+    if (target.src === clearUrl || target.src === `${window.location.origin}${clearUrl}`) return;
     if (frameId !== expectedFrame) return;
 
     crossFade(frameId);
@@ -236,17 +246,19 @@ function getNextFrameName(current) {
 
 /** @param {string} rawUrl @returns {string} */
 function checkToProxyRoute(rawUrl) {
-console.log("checkToProxyRoute: window.location: ", window.location)
   if (!rawUrl || typeof rawUrl !== "string") {
     return "";
   }
+  if (window.location.origin !== KIOSK_PROXY_ORIGIN) {
+    return rawUrl;
+  }
   let target;
   try {
-    target = new URL(rawUrl, window.location.origin);
+    target = new URL(rawUrl, getPageUrl());
   } catch {
     return rawUrl;
   }
-  if (target.origin === KIOSK_PROXY_ORIGIN || PROXY_BYPASS_ORIGINS.has(window.location.origin)) {
+  if (target.origin === KIOSK_PROXY_ORIGIN) {
     return target.toString();
   }
   if (target.protocol !== "http:" && target.protocol !== "https:") {
@@ -327,7 +339,8 @@ function scheduleReconnect() {
 function buildSocketUrl(name) {
     const target = parseChannelTarget(name);
     if (!target) return "";
-    const protocol = window.location.protocol === "https:" ? "wss" : "ws";
+    // The socket goes straight to the server; the proxy neither caches nor forwards it.
+    const protocol = getPageUrl().protocol === "https:" ? "wss" : "ws";
     return `${protocol}://${target.host}/_ws/channel/${encodeURIComponent(target.slug)}`;
 }
 
@@ -413,7 +426,7 @@ function start() {
     iframeTwo.addEventListener("load", (e) => iframeLoadHandler(e, "iframe-two"));
 
     currentLocation = LOADING_VIEW_URL;
-    iframeOne.src = LOADING_VIEW_URL;
+    iframeOne.src = viewUrl(LOADING_VIEW_URL);
     iframeOne.classList.add("active");
 
     const params = getUrlParameters(window.location.search.slice(1).split("&"));
