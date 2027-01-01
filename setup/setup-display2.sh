@@ -4,7 +4,7 @@ set -euo pipefail
 exec 3>&1 4>&2 5<&0
 
 STATE_DIR=/var/lib/displaynetworks-display-setup
-RECOVERY_URL=https://github.com/webitupdotbiz/displaynetworks/releases/download/v2.0.3rf/displaynetworks-display.tar.gz
+RECOVERY_URL=https://github.com/webitupdotbiz/displaynetworks/releases/download/v2.0.3rg/displaynetworks-display.tar.gz
 ERR_LOG="$STATE_DIR/error.log"
 DNWHOME=/usr/share/displaynetworks
 PROXY_CACHE_DIR=/var/cache/displaynetworks-proxy
