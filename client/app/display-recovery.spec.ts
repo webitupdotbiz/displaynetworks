@@ -24,7 +24,7 @@ class Socket {
   static instances: Socket[] = [];
   readyState = Socket.CONNECTING;
   private listeners: Record<string, Listener> = {};
-  constructor(_url: string) { Socket.instances.push(this); }
+  constructor(readonly url: string) { Socket.instances.push(this); }
   addEventListener(type: string, listener: Listener): void { this.listeners[type] = listener; }
   send(): void {}
   open(): void { this.readyState = Socket.OPEN; this.listeners['open']?.({}); }
@@ -34,7 +34,9 @@ class Socket {
   }
 }
 
-function startDisplay() {
+const directLocation = { origin: 'https://example.test', search: '?name=screen', pathname: '/' };
+
+function startDisplay(location = directLocation) {
   Socket.instances = [];
   const one = new Frame('iframe-one');
   const two = new Frame('iframe-two');
@@ -45,7 +47,7 @@ function startDisplay() {
   runInNewContext(script, {
     document: { getElementById: (id: string) => id === 'iframe-one' ? one : two },
     window: {
-      location: { origin: 'https://example.test', protocol: 'https:', host: 'example.test', search: '?name=screen', pathname: '/' },
+      location,
       addEventListener: (_type: string, listener: () => void) => { start = listener; },
     },
     WebSocket: Socket,
@@ -53,6 +55,7 @@ function startDisplay() {
     clearTimeout,
     console: { warn: jest.fn(), error: jest.fn() },
     Intl,
+    URL,
   });
   if (!start) throw new Error('Display load handler not found');
   start();
@@ -62,6 +65,20 @@ function startDisplay() {
 describe('display reconnection', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
+
+  it('connects the socket directly but loads frames through the proxy', () => {
+    const { one, two } = startDisplay(
+      { origin: 'http://127.0.0.1', search: '', pathname: '/p/https/example.test/screen' });
+    const socket = Socket.instances[0];
+    expect(socket.url).toBe('wss://example.test/_ws/channel/screen');
+    expect(one.src).toBe('http://127.0.0.1/p/https/example.test/_view/loading.html');
+    socket.open();
+    socket.update('/v/video');
+    expect(two.src).toBe('http://127.0.0.1/p/https/example.test/v/video');
+    two.load();
+    jest.advanceTimersByTime(1300);
+    expect(one.src).toBe('http://127.0.0.1/p/https/example.test/_view/clear.html');
+  });
 
   it('retries a channel frame that times out', () => {
     const { one, two } = startDisplay();
