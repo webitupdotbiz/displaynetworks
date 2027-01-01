@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, TCPConnector, ThreadedResolver, web
 
 HOST = os.environ.get("KIOSK_CACHE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("KIOSK_CACHE_PORT", "8080"))
@@ -597,7 +597,11 @@ async def on_startup(app: web.Application) -> None:
     app["inflight"] = {}
     app["active"] = {}
     app["retry_after"] = {}
-    app["session"] = ClientSession(timeout=ClientTimeout(total=None, sock_connect=10, sock_read=60))
+    # aiodns keeps the DNS settings it saw at start, which may be before the network is up.
+    app["session"] = ClientSession(
+        connector=TCPConnector(resolver=ThreadedResolver()),
+        timeout=ClientTimeout(total=None, sock_connect=10, sock_read=60),
+    )
     for path in cache_files():
         if path.suffix in {".part", ".tmp"}:
             try:
