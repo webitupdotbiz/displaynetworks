@@ -4,8 +4,10 @@ set -euo pipefail
 exec 3>&1 4>&2 5<&0
 
 STATE_DIR=/var/lib/displaynetworks-display-setup
+RECOVERY_URL=https://github.com/webitupdotbiz/displaynetworks/releases/download/v2.0.3/displaynetworks-display.tar.gz
 ERR_LOG="$STATE_DIR/error.log"
 DNWHOME=/usr/share/displaynetworks
+PROXY_CACHE_DIR=/var/cache/displaynetworks-proxy
 BOOT_ID_FILE=/proc/sys/kernel/random/boot_id
 PROGRESS_PID=""
 TEMP_FILE=""
@@ -89,6 +91,27 @@ ask_var() {
 save_marker() {
     : > "$STATE_DIR/$1.tmp"
     mv -f -- "$STATE_DIR/$1.tmp" "$STATE_DIR/$1"
+}
+
+to_proxy_url() {
+    local raw_url=$1
+    if [[ "$raw_url" =~ ^http://127\.0\.0\.1(:80)?/p/ ]]; then
+        printf '%s\n' "$raw_url"
+        return 0
+    fi
+    python3 - "$raw_url" <<'PY'
+import sys
+from urllib.parse import urlparse
+
+parsed = urlparse(sys.argv[1])
+if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    raise SystemExit(1)
+host = parsed.hostname.lower()
+port = f":{parsed.port}" if parsed.port else ""
+path = parsed.path or "/"
+query = f"?{parsed.query}" if parsed.query else ""
+print(f"http://127.0.0.1/p/{parsed.scheme}/{host}{port}{path}{query}")
+PY
 }
 
 check_apt_update() {
@@ -204,7 +227,7 @@ if [[ $(id -u) != 0 ]]; then
     exit 1
 fi
 if (( $# != 0 )); then
-    echo "Error: setup-display.sh does not accept arguments." >&2
+    echo "Error: setup-display2.sh does not accept arguments." >&2
     exit 1
 fi
 
@@ -349,7 +372,7 @@ fi
 show_progress "Package updates checked"
 
 STAGE="hardware detection"
-PKGS=(xserver-xorg-core xserver-xorg-input-libinput x11-xserver-utils lightdm ca-certificates apt-listchanges unclutter)
+PKGS=(curl tar gzip python3 python3-aiohttp xserver-xorg-core xserver-xorg-input-libinput x11-xserver-utils lightdm ca-certificates apt-listchanges unclutter )
 if [[ "$IS_RPI" == false ]]; then
     PKGS+=(xorg firmware-linux-free firmware-misc-nonfree)
 else
@@ -556,7 +579,6 @@ while true; do
     "$browser" \
         --kiosk \
         --disable-session-crashed-bubble \
-        --incognito \
         --overscroll-history-navigation=0 \
         --disable-pinch \
         --no-first-run \
@@ -592,8 +614,97 @@ if [[ -f "$STATE_DIR/kiosk.intent" && ( -e "$kiosk_target" || -L "$kiosk_target"
 fi
 mv -f -- "$STATE_DIR/kiosk.next" "$STATE_DIR/kiosk.candidate"
 install_managed kiosk /usr/local/bin/displaynetworks-kiosk.sh 755
-printf 'url=%s\nrotate=%s\nbrowser=%s\n' "$BROWSER_URL" "$ROTATION" "$BROWSER" > "$STATE_DIR/display-config.candidate"
+
+PROXY_BROWSER_URL=$(to_proxy_url "$BROWSER_URL")
+printf 'url=%s\nrotate=%s\nbrowser=%s\n' "$PROXY_BROWSER_URL" "$ROTATION" "$BROWSER" > "$STATE_DIR/display-config.candidate"
 install_managed display-config "$DNWHOME/config.properties" 644
+
+STAGE="display recovery"
+recovery_archive="$STATE_DIR/recovery.tar.gz"
+recovery_download=$recovery_archive
+if [[ ! -f "$recovery_archive" ]]; then
+    recovery_download="$recovery_archive.tmp"
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-connrefused \
+        --connect-timeout 15 --max-time 300 -o "$recovery_download" "$RECOVERY_URL"
+fi
+gzip -t "$recovery_download"
+rm -rf -- "$STATE_DIR/recovery"
+python3 - "$recovery_download" "$STATE_DIR/recovery" <<'PY'
+import sys
+import tarfile
+from pathlib import Path
+
+expected = ['setup/display-reboot.sh', 'setup/install-display-recovery.py',
+            'setup/kiosk-supervisor.py', 'setup/proxy.py']
+target = Path(sys.argv[2])
+with tarfile.open(sys.argv[1], 'r:gz') as archive:
+    members = [item for item in archive.getmembers()
+               if not (item.isdir() and item.name == 'setup')]
+    if (sorted(item.name for item in members) != expected or
+            not all(item.isfile() for item in members)):
+        raise ValueError('Unexpected display release archive contents')
+    (target / 'setup').mkdir(parents=True)
+    for item in members:
+        (target / item.name).write_bytes(archive.extractfile(item).read())
+PY
+# Cache only an archive that passed validation, so a bad download is fetched again.
+if [[ "$recovery_download" != "$recovery_archive" ]]; then
+    mv -f -- "$recovery_download" "$recovery_archive"
+fi
+recovery_hash=$(sha256sum "$recovery_archive")
+recovery_hash=${recovery_hash%% *}
+if [[ -f "$STATE_DIR/recovery.sha256" ]]; then
+    [[ $(<"$STATE_DIR/recovery.sha256") == "$recovery_hash" ]] || {
+        echo "Error: saved display release archive has changed." >&2
+        exit 1
+    }
+else
+    printf '%s\n' "$recovery_hash" > "$STATE_DIR/recovery.sha256.tmp"
+    mv -f -- "$STATE_DIR/recovery.sha256.tmp" "$STATE_DIR/recovery.sha256"
+fi
+python3 "$STATE_DIR/recovery/setup/install-display-recovery.py"
+
+STAGE="local caching proxy"
+cp -f -- "$STATE_DIR/recovery/setup/proxy.py" "$STATE_DIR/proxy.candidate"
+install_managed proxy "$DNWHOME/proxy.py" 644
+
+if [[ -L "$PROXY_CACHE_DIR" ]]; then
+    echo "Error: refusing symlinked proxy cache directory: $PROXY_CACHE_DIR" >&2
+    exit 1
+fi
+mkdir -p "$PROXY_CACHE_DIR"
+chown "$APP_USER:$APP_USER" "$PROXY_CACHE_DIR"
+chmod 750 "$PROXY_CACHE_DIR"
+
+cat > "$STATE_DIR/proxy-service.candidate" <<EOF
+[Unit]
+Description=Display Networks Local Caching Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$APP_USER
+Group=$APP_USER
+Environment="KIOSK_CACHE_HOST=127.0.0.1"
+Environment="KIOSK_CACHE_PORT=80"
+Environment="KIOSK_CACHE_DIR=$PROXY_CACHE_DIR"
+ExecStart=/usr/bin/python3 $DNWHOME/proxy.py
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=$PROXY_CACHE_DIR
+
+[Install]
+WantedBy=multi-user.target
+EOF
+install_managed proxy-service /etc/systemd/system/displaynetworks-proxy.service 644
+systemctl daemon-reload
+systemctl enable displaynetworks-proxy.service
 show_progress "Kiosk configured"
 
 STAGE="verification"
@@ -602,8 +713,10 @@ if [[ ! -x /usr/local/bin/displaynetworks-kiosk.sh || ! -x "$BROWSER" ]]; then
     echo "Error: kiosk or browser executable is missing." >&2
     exit 1
 fi
-if [[ $(systemctl get-default) != graphical.target ]] || ! systemctl is-enabled --quiet lightdm; then
-    echo "Error: graphical target or LightDM is not enabled." >&2
+if [[ $(systemctl get-default) != graphical.target ]] ||
+   ! systemctl is-enabled --quiet lightdm ||
+   ! systemctl is-enabled --quiet displaynetworks-proxy.service; then
+    echo "Error: graphical target, LightDM, or proxy service is not enabled." >&2
     exit 1
 fi
 if [[ "$IS_RPI" == true ]]; then
@@ -623,7 +736,9 @@ done
 for entry in lightdm:/etc/lightdm/lightdm.conf.d/90-displaynetworks-kiosk.conf \
     session:/usr/share/xsessions/displaynetworks-kiosk.desktop \
     kiosk:/usr/local/bin/displaynetworks-kiosk.sh \
-    "display-config:$DNWHOME/config.properties"; do
+    "display-config:$DNWHOME/config.properties" \
+    "proxy:$DNWHOME/proxy.py" \
+    proxy-service:/etc/systemd/system/displaynetworks-proxy.service; do
     name=${entry%%:*}
     target=${entry#*:}
     [[ ! -L "$target" ]] && cmp -s "$STATE_DIR/$name.candidate" "$target" || {
